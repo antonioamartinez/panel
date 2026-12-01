@@ -47,6 +47,7 @@ class CaseResult(BaseModel):
     correct: bool
     named_criterion: bool | None  # for true rejections: did the judge name the labelled fault
     issues: list[str]
+    judge_failure: str | None = None  # why the judge gave no verdict, when it gave none
 
 
 class ModeScore(BaseModel):
@@ -117,6 +118,11 @@ async def evaluate_judge(path: Path, model: LanguageModel, settings: Settings) -
                 correct=predicted == case.label,
                 named_criterion=named,
                 issues=[f"{i.criterion}: {i.detail}" for i in verdict.issues],
+                judge_failure=(
+                    f"{verdict.judge_failure.kind.value}: {verdict.judge_failure.detail}"
+                    if verdict.judge_failure
+                    else None
+                ),
             )
         )
 

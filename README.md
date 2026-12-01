@@ -204,26 +204,29 @@ the graph.
 Every run prints each disagreement with the judge's own reasons, so a run log explains
 itself without the JSON artifact.
 
-Golden set results. The fake judge scores word overlap and runs in CI. The Claude row is one
-run of `claude-sonnet-5-5` at medium effort through the `judge-claude` workflow
-([run 46562511585](https://github.com/antonioamartinez/panel/actions/runs/46562511585),
-December 2026), **with the first version of the judge prompt**:
+The fake judge scores word overlap and runs in CI. The Claude rows are `claude-sonnet-5-5`
+at medium effort through the `judge-claude` workflow, one run per prompt, December 2026:
+the first prompt in
+[run 46562511585](https://github.com/antonioamartinez/panel/actions/runs/46562511585) and
+the second in
+[run 46565829369](https://github.com/antonioamartinez/panel/actions/runs/46565829369).
+The prompts are described below the tables.
 
-| judge | accuracy | Cohen's kappa | false accept | false reject | named the right fault |
-|---|---|---|---|---|---|
-| fake (word overlap) | 0.625 | 0.182 | 0.312 | 0.500 | 0.909 |
-| Claude Sonnet 5.5, first prompt | 0.875 | 0.690 | 0.000 | 0.375 | 1.000 |
+| set | judge | accuracy | Cohen's kappa | false accept | false reject | named the right fault |
+|---|---|---|---|---|---|---|
+| golden | fake (word overlap) | 0.625 | 0.182 | 0.312 | 0.500 | 0.909 |
+| golden | Claude, first prompt | 0.875 | 0.690 | 0.000 | 0.375 | 1.000 |
+| golden | Claude, second prompt | 0.913 | 0.777 | 0.000 | 0.286 | 1.000 |
+| held-out | fake (word overlap) | 0.650 | 0.300 | 0.500 | 0.200 | 0.800 |
+| held-out | Claude, second prompt | 1.000 | 1.000 | 0.000 | 0.000 | 1.000 |
 
-| judge | faithful | paraphrase | fabricated | distorted | miscited | incomplete | off topic | structural |
-|---|---|---|---|---|---|---|---|---|
-| fake | 4/4 | 0/4 | 3/3 | 0/3 | 3/3 | 2/3 | 1/2 | 2/2 |
-| Claude, first prompt | 3/4 | 2/4 | 3/3 | 3/3 | 3/3 | 3/3 | 2/2 | 2/2 |
-
-Held-out set, fake judge (Claude not yet run on it):
-
-| judge | accuracy | Cohen's kappa | false accept | false reject | named the right fault |
-|---|---|---|---|---|---|
-| fake (word overlap) | 0.650 | 0.300 | 0.500 | 0.200 | 0.800 |
+| set | judge | faithful | paraphrase | fabricated | distorted | miscited | incomplete | off topic | structural |
+|---|---|---|---|---|---|---|---|---|---|
+| golden | fake | 4/4 | 0/4 | 3/3 | 0/3 | 3/3 | 2/3 | 1/2 | 2/2 |
+| golden | Claude, first | 3/4 | 2/4 | 3/3 | 3/3 | 3/3 | 3/3 | 2/2 | 2/2 |
+| golden | Claude, second | 4/4 | 1/4 | 3/3 | 3/3 | 3/3 | 3/3 | 2/2 | 2/2 |
+| held-out | fake | 3/3 | 5/7 | 2/2 | 0/4 | 1/1 | 2/2 | 0/1 | none |
+| held-out | Claude, second | 3/3 | 7/7 | 2/2 | 4/4 | 1/1 | 2/2 | 1/1 | none |
 
 The fake judge has the expected shape for a lexical judge, and it is the reason the sets
 exist. Word overlap catches invented claims and wrong citations. It rejects most faithful
@@ -232,23 +235,30 @@ match. A judge that cannot tell "most general" from "most specific" is not fit t
 anything, and these sets show that in one command. CI holds the fake judge to its baseline
 on both sets so a change to the checks or the data that shifts these numbers is noticed.
 
-Claude, with the first prompt, caught all 16 bad golden drafts and named the right fault on
-each, including the three distortions the fake judge waved through. Its errors all ran the
-other way: it rejected 3 of the 8 drafts I labelled as good, one close to the source and two
-paraphrases. In the pipeline a false reject costs a retry rather than letting a bad draft
-through, but with `PANEL_MAX_ATTEMPTS=3` a judge that strict can escalate a section that
-was fine. That run printed no reasons, so the change below is a fix by principle, not one
-fitted to those three drafts.
+With the first prompt, Claude caught all 16 bad golden drafts but rejected 3 of the 8 I
+labelled as good. That prompt told the judge to "be strict" and gave each criterion one
+line. The second tells it to judge meaning, not wording: rewording, merging and reordering
+are fine, and so is on-topic detail beyond the key points. It fails a criterion only for a
+fault it can name in a specific sentence, and it spells out what still fails: an added
+fact, a changed detail, a claim stronger or weaker than the source, or a wrong citation.
+The first run printed no reasons, so this was a change by principle, not one fitted to
+those three drafts.
 
-The first prompt told the judge to "be strict" and gave each criterion one line. The second
-tells it to judge meaning, not wording: rewording, merging and reordering are fine, and so is
-on-topic detail beyond the key points. It fails a criterion only for a fault it can name in
-a specific sentence, and it spells out what still fails: an added fact, a changed detail, a
-claim stronger or weaker than the source, or a wrong citation. The aim is to cut false
-rejects without giving back any false accepts, so the gate for Claude now allows a false
-accept rate of zero on both sets (it was 0.10 before the first run), with accuracy at least
-0.85. The golden numbers above will be replaced by the second prompt's on the next run, and
-the held-out numbers are the ones to trust, since nothing was tuned on those drafts.
+With the second prompt, Claude got all 20 held-out drafts right, including the seven
+paraphrases and the four one-detail distortions, and it still accepted no bad draft on
+either set. On the golden set it rejected two good drafts, and its reasons show both calls
+were right and my labels were wrong. One draft says ClassVar means an attribute "must not"
+be assigned on instances where the source says "should not"; the other says "most" context
+managers are single-use where the source says "many". Both overstate the source, which is
+exactly what the rubric asks the judge to catch. On the remaining golden draft the judge
+gave no verdict after two tries, so it counts as unavailable and is left out of the
+accuracy (21 of 23 scored); that run did not record why, and the eval now prints the cause
+of any outage. The gate for Claude allows a false accept rate of zero on both sets (it was
+0.10 before the first run) and accuracy at least 0.85, and both runs passed it.
+
+Two caveats. Each prompt has one run, so there is no variance yet. And 20 held-out drafts
+written by the same person who wrote the prompt is a small, friendly test: a perfect score
+here says the judge reads the way I read, not that it is right in general.
 
 Running it costs API calls (about 42 per run across both sets), so it is not part of CI. The
 `judge-claude` workflow runs it on demand from the Actions tab with an `ANTHROPIC_API_KEY`
@@ -334,9 +344,11 @@ then have to catch.
 * **One person wrote and labelled both judge sets.** 44 cases with one labeller can show that
   a judge is unfit, as it does for the fake. It cannot certify that a good judge is good. A
   second labeller and an agreement score between the two would come first.
-* **The Claude judge has been scored once, with the old prompt.** That run rejected 3 of 8
-  good drafts. The prompt now judges meaning rather than wording; the next run scores it on
-  both sets. Several runs would give a variance, and a second labeller would check my labels.
+* **Two golden labels are wrong.** The judge's reasons showed that two drafts I labelled
+  as good paraphrases overstate their source. The run numbers above are reported against
+  the labels as they stood; the drafts should be corrected and the set rerun.
+* **One run per prompt.** Several runs would give a variance, and a second labeller would
+  check my labels.
 * **The recovery eval measures control flow only.** It uses the fake model, so it proves the
   graph retries, escalates and labels correctly. It says nothing about whether Claude's
   second draft is better than its first.

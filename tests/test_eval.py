@@ -10,7 +10,7 @@ from panel.cli import gate
 from panel.config import Settings
 from panel.eval.judge import JudgeReport, cohen_kappa, evaluate_judge, load_golden
 from panel.eval.recovery import evaluate_recovery, load_scenarios
-from panel.llm import FakeModel
+from panel.llm import FakeModel, Fault, FaultInjector, FaultKind
 from panel.models import Usage, Verdict
 from panel.retrieval import EvidenceIndex
 from tests.conftest import ROOT
@@ -60,6 +60,16 @@ async def test_fake_judge_heldout_baseline(settings: Settings) -> None:
     assert report.cases == 20
     assert report.by_mode["distorted"].correct == 0  # still blind to changed details
     assert report.accuracy == pytest.approx(0.65)
+
+
+async def test_judge_outage_is_reported_with_its_cause(settings: Settings) -> None:
+    down = FaultInjector(
+        FakeModel(), [Fault(role="judge", calls="always", kind=FaultKind.PROVIDER_ERROR)]
+    )
+    report = await evaluate_judge(EVAL / "judge_heldout.jsonl", down, settings)
+    assert report.unavailable == report.cases
+    assert all(r.predicted == "unavailable" for r in report.results)
+    assert all((r.judge_failure or "").startswith("provider_error") for r in report.results)
 
 
 def test_gate_checks_each_judge_set_separately() -> None:

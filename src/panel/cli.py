@@ -134,7 +134,7 @@ def _print_judge(name: str, r: JudgeReport) -> None:
     # Every disagreement with the judge's own reasons, so a run shows why without the JSON.
     for res in r.results:
         if not res.correct:
-            why = "; ".join(res.issues) or "no issues raised"
+            why = "; ".join(res.issues) or res.judge_failure or "no issues raised"
             print(f"  WRONG {res.id}: labelled {res.label}, judged {res.predicted}: {why}")
 
 
