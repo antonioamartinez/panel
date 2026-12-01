@@ -19,6 +19,10 @@ from panel.models import RunReport
 from panel.retrieval import EvidenceIndex
 
 EVAL_DIR = Path("data/eval")
+# The golden set is the one the README has reported on since the first run. The held-out set
+# was written after the judge prompt changed, so a prompt tuned on the golden set is still
+# measured on drafts it has never been checked against.
+JUDGE_SETS = {"golden": "judge_golden.jsonl", "heldout": "judge_heldout.jsonl"}
 
 
 def _settings(args: argparse.Namespace) -> Settings:
@@ -76,7 +80,7 @@ def _check(name: str, value: float, limit: float, *, at_most: bool) -> str | Non
 
 
 def gate(
-    judge: JudgeReport | None, recovery: RecoveryReport | None, limits: dict[str, Any]
+    judges: dict[str, JudgeReport], recovery: RecoveryReport | None, limits: dict[str, Any]
 ) -> list[str]:
     problems: list[str | None] = []
     if recovery is not None:
@@ -100,25 +104,25 @@ def gate(
                 at_most=True,
             ),
         ]
-    if judge is not None:
-        j = limits["judge"].get(judge.model)
+    for name, judge in judges.items():
+        j = limits["judge"].get(name, {}).get(judge.model)
         if j is None:
-            problems.append(f"no judge thresholds for model {judge.model!r}")
-        else:
-            problems += [
-                _check("judge accuracy", judge.accuracy, j["min_accuracy"], at_most=False),
-                _check(
-                    "judge false accept rate",
-                    judge.false_accept_rate,
-                    j["max_false_accept_rate"],
-                    at_most=True,
-                ),
-            ]
+            problems.append(f"no judge thresholds for set {name!r} and model {judge.model!r}")
+            continue
+        problems += [
+            _check(f"{name} judge accuracy", judge.accuracy, j["min_accuracy"], at_most=False),
+            _check(
+                f"{name} judge false accept rate",
+                judge.false_accept_rate,
+                j["max_false_accept_rate"],
+                at_most=True,
+            ),
+        ]
     return [p for p in problems if p]
 
 
-def _print_judge(r: JudgeReport) -> None:
-    print(f"judge agreement ({r.model}, {r.cases} hand-labelled drafts)")
+def _print_judge(name: str, r: JudgeReport) -> None:
+    print(f"judge agreement, {name} set ({r.model}, {r.cases} hand-labelled drafts)")
     print(
         f"  accuracy {r.accuracy:.3f}  kappa {r.kappa:.3f}  false accept {r.false_accept_rate:.3f}"
         f"  false reject {r.false_reject_rate:.3f}  named the fault {r.criterion_match:.3f}"
@@ -127,6 +131,11 @@ def _print_judge(r: JudgeReport) -> None:
         print(f"  judge unavailable on {r.unavailable} case(s)")
     for mode, s in r.by_mode.items():
         print(f"  {mode:<12} {s.correct}/{s.cases}")
+    # Every disagreement with the judge's own reasons, so a run shows why without the JSON.
+    for res in r.results:
+        if not res.correct:
+            why = "; ".join(res.issues) or "no issues raised"
+            print(f"  WRONG {res.id}: labelled {res.label}, judged {res.predicted}: {why}")
 
 
 def _print_recovery(r: RecoveryReport) -> None:
@@ -144,33 +153,37 @@ def _print_recovery(r: RecoveryReport) -> None:
 
 async def _evaluate(
     args: argparse.Namespace,
-) -> tuple[JudgeReport | None, RecoveryReport | None]:
+) -> tuple[dict[str, JudgeReport], RecoveryReport | None]:
     settings = _settings(args)
-    judge = recovery = None
+    judges: dict[str, JudgeReport] = {}
+    recovery = None
     if args.only in (None, "judge"):
         model = build_model(settings)
-        judge = await evaluate_judge(EVAL_DIR / "judge_golden.jsonl", model, settings)
+        for name, filename in JUDGE_SETS.items():
+            judges[name] = await evaluate_judge(EVAL_DIR / filename, model, settings)
     if args.only in (None, "recovery"):
         index = EvidenceIndex.from_directory(settings.corpus_dir)
         recovery = await evaluate_recovery(EVAL_DIR / "recovery.jsonl", index, settings)
-    return judge, recovery
+    return judges, recovery
 
 
 def _eval(args: argparse.Namespace) -> int:
-    judge, recovery = asyncio.run(_evaluate(args))
-    if judge:
-        _print_judge(judge)
+    judges, recovery = asyncio.run(_evaluate(args))
+    for name, report in judges.items():
+        _print_judge(name, report)
     if recovery:
         _print_recovery(recovery)
     if args.json:
+        golden, heldout = judges.get("golden"), judges.get("heldout")
         out = {
-            "judge": judge.model_dump(mode="json") if judge else None,
+            "judge": golden.model_dump(mode="json") if golden else None,
+            "judge_heldout": heldout.model_dump(mode="json") if heldout else None,
             "recovery": recovery.model_dump(mode="json") if recovery else None,
         }
         Path(args.json).write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
     if args.gate:
         limits = json.loads((EVAL_DIR / "thresholds.json").read_text(encoding="utf-8"))
-        problems = gate(judge, recovery, limits)
+        problems = gate(judges, recovery, limits)
         for p in problems:
             print(f"gate: {p}")
         print("gate: passed" if not problems else "gate: FAILED")

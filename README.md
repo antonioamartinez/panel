@@ -183,50 +183,77 @@ report as an artifact.
 
 ### Judge agreement
 
-`data/eval/judge_golden.jsonl` holds 24 drafts I wrote and labelled by hand, each with its
-heading, key points and source passages from the corpus. Eight should pass: four close to
-the source wording and four faithful paraphrases. Sixteen should fail, each in one way: an
-invented claim, one detail changed ("most specific" for "most general"), a true claim cited
-to the wrong passage, a missed key point, drift off the heading, or a structural fault. The
-eval runs every draft through `review`, the same function that gates drafts in the graph.
+Two hand-labelled sets, both run through `review`, the same function that gates drafts in
+the graph.
 
-Results for both judges. The fake judge scores word overlap and runs in CI. The Claude row
-is one run of `claude-sonnet-5-5` at medium effort through the `judge-claude` workflow
+* `data/eval/judge_golden.jsonl` holds 24 drafts I wrote and labelled by hand, each with its
+  heading, key points and source passages from the corpus. Eight should pass: four close to
+  the source wording and four faithful paraphrases. Sixteen should fail, each in one way: an
+  invented claim, one detail changed ("most specific" for "most general"), a true claim
+  cited to the wrong passage, a missed key point, drift off the heading, or a structural
+  fault.
+* `data/eval/judge_heldout.jsonl` holds 20 more, written after the first Claude run, at the
+  same time as the prompt change below and before any run of it. They use passages the
+  golden set never touches (other data class sections, generics in standard collections,
+  pattern matching guards and wildcards). Ten should
+  pass, seven of them paraphrases that reword, merge or reorder source sentences while
+  keeping the strength of every claim. Ten should fail, four of them by changing one detail
+  ("emulates immutability" made "truly immutable", a guard checked before the pattern
+  instead of after). A test checks that the two sets share no draft and no passage.
+
+Every run prints each disagreement with the judge's own reasons, so a run log explains
+itself without the JSON artifact.
+
+Golden set results. The fake judge scores word overlap and runs in CI. The Claude row is one
+run of `claude-sonnet-5-5` at medium effort through the `judge-claude` workflow
 ([run 46562511585](https://github.com/antonioamartinez/panel/actions/runs/46562511585),
-December 2026):
+December 2026), **with the first version of the judge prompt**:
 
 | judge | accuracy | Cohen's kappa | false accept | false reject | named the right fault |
 |---|---|---|---|---|---|
 | fake (word overlap) | 0.625 | 0.182 | 0.312 | 0.500 | 0.909 |
-| Claude Sonnet 5.5 | 0.875 | 0.690 | 0.000 | 0.375 | 1.000 |
+| Claude Sonnet 5.5, first prompt | 0.875 | 0.690 | 0.000 | 0.375 | 1.000 |
 
 | judge | faithful | paraphrase | fabricated | distorted | miscited | incomplete | off topic | structural |
 |---|---|---|---|---|---|---|---|---|
 | fake | 4/4 | 0/4 | 3/3 | 0/3 | 3/3 | 2/3 | 1/2 | 2/2 |
-| Claude | 3/4 | 2/4 | 3/3 | 3/3 | 3/3 | 3/3 | 2/2 | 2/2 |
+| Claude, first prompt | 3/4 | 2/4 | 3/3 | 3/3 | 3/3 | 3/3 | 2/2 | 2/2 |
 
-The fake judge has the expected shape for a lexical judge, and it is the reason the set
-exists. Word overlap catches invented claims and wrong citations. It rejects every faithful
-paraphrase, because the words differ, and accepts every distortion, because the words match.
-A judge that cannot tell "most general" from "most specific" is not fit to gate anything,
-and this set shows that in one command. CI holds the fake judge to its baseline (accuracy at
-least 0.6) so a change to the checks or the golden set that shifts these numbers is noticed.
+Held-out set, fake judge (Claude not yet run on it):
 
-Claude caught all 16 bad drafts and named the right fault on each, including the three
-distortions the fake judge waved through. Its errors all run the other way: it rejected 3
-of the 8 drafts I labelled as good, one close to the source and two paraphrases. It passed
-its gate (accuracy at least 0.85, false accept at most 0.10; targets set before measuring),
-but a 0.375 false reject rate is the number to work on. In the pipeline a false reject costs
-a retry rather than letting a bad draft through, and with `PANEL_MAX_ATTEMPTS=3` a judge this strict can
-escalate a section that was fine. Two caveats keep this from being a strong claim. It is one
-run, so I have no variance yet, and the 8 good drafts are a small denominator: one
-different verdict moves the false reject rate by 0.125. I also have not yet read the three
-rejections, so I cannot say whether the judge is too strict or my labels are too generous.
+| judge | accuracy | Cohen's kappa | false accept | false reject | named the right fault |
+|---|---|---|---|---|---|
+| fake (word overlap) | 0.650 | 0.300 | 0.500 | 0.200 | 0.800 |
 
-Running it costs API calls (about 22 per run), so it is not part of CI. The `judge-claude`
-workflow runs it on demand from the Actions tab with an `ANTHROPIC_API_KEY` repository
-secret and uploads the report as an artifact; locally,
-`PANEL_PROVIDER=anthropic uv run panel eval --only judge --gate` produces the same table.
+The fake judge has the expected shape for a lexical judge, and it is the reason the sets
+exist. Word overlap catches invented claims and wrong citations. It rejects most faithful
+paraphrases, because the words differ, and accepts every distortion, because the words
+match. A judge that cannot tell "most general" from "most specific" is not fit to gate
+anything, and these sets show that in one command. CI holds the fake judge to its baseline
+on both sets so a change to the checks or the data that shifts these numbers is noticed.
+
+Claude, with the first prompt, caught all 16 bad golden drafts and named the right fault on
+each, including the three distortions the fake judge waved through. Its errors all ran the
+other way: it rejected 3 of the 8 drafts I labelled as good, one close to the source and two
+paraphrases. In the pipeline a false reject costs a retry rather than letting a bad draft
+through, but with `PANEL_MAX_ATTEMPTS=3` a judge that strict can escalate a section that
+was fine. That run printed no reasons, so the change below is a fix by principle, not one
+fitted to those three drafts.
+
+The first prompt told the judge to "be strict" and gave each criterion one line. The second
+tells it to judge meaning, not wording: rewording, merging and reordering are fine, and so is
+on-topic detail beyond the key points. It fails a criterion only for a fault it can name in
+a specific sentence, and it spells out what still fails: an added fact, a changed detail, a
+claim stronger or weaker than the source, or a wrong citation. The aim is to cut false
+rejects without giving back any false accepts, so the gate for Claude now allows a false
+accept rate of zero on both sets (it was 0.10 before the first run), with accuracy at least
+0.85. The golden numbers above will be replaced by the second prompt's on the next run, and
+the held-out numbers are the ones to trust, since nothing was tuned on those drafts.
+
+Running it costs API calls (about 42 per run across both sets), so it is not part of CI. The
+`judge-claude` workflow runs it on demand from the Actions tab with an `ANTHROPIC_API_KEY`
+repository secret and uploads the report as an artifact; locally,
+`PANEL_PROVIDER=anthropic uv run panel eval --only judge --gate` produces the same tables.
 
 ### Failure recovery
 
@@ -304,13 +331,12 @@ then have to catch.
 
 ## Limitations and what I would do next
 
-* **One person wrote and labelled the golden set.** 24 cases with one labeller can show that
+* **One person wrote and labelled both judge sets.** 44 cases with one labeller can show that
   a judge is unfit, as it does for the fake. It cannot certify that a good judge is good. A
   second labeller and an agreement score between the two would come first.
-* **The Claude judge is scored once, and it is too strict.** It rejected 3 of 8 good drafts.
-  The next step is to read each rejection, decide whether the rubric prompt or the label is
-  wrong, run it several times for variance, and tune the prompt on half the set with the
-  other half held out for the final number.
+* **The Claude judge has been scored once, with the old prompt.** That run rejected 3 of 8
+  good drafts. The prompt now judges meaning rather than wording; the next run scores it on
+  both sets. Several runs would give a variance, and a second labeller would check my labels.
 * **The recovery eval measures control flow only.** It uses the fake model, so it proves the
   graph retries, escalates and labels correctly. It says nothing about whether Claude's
   second draft is better than its first.
@@ -336,7 +362,7 @@ src/panel/
   eval/             judge agreement and failure recovery
   cli.py            panel run | eval | graph
 data/corpus/        sample documents (public domain PEPs)
-data/eval/          golden drafts, fault scenarios, CI thresholds
+data/eval/          labelled drafts, fault scenarios, CI thresholds
 tests/              unit, graph, eval and CLI tests with no network
 ```
 

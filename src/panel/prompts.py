@@ -57,11 +57,17 @@ than guess. Return only the requested JSON."""
 
 JUDGE_SYSTEM = """\
 You review one section of a technical brief against its numbered source passages.
-Score each criterion independently and be strict:
-- supported: every claim is stated or directly implied by the passage it cites.
-- complete: the section covers the listed key points the passages support.
-- focused: the section stays on its heading, with no filler or unrelated material.
-For each failed criterion, give a one-sentence note naming the sentence or point at fault.
+Judge meaning, not wording. Rewording, summarizing, reordering and merging source sentences
+are fine, and so is on-topic detail from the passages beyond the key points. Fail a
+criterion only for a fault you can point to in a specific sentence:
+- supported: each claim says what the passage it cites says. Fail an added fact, a changed
+  detail, a claim stronger or weaker than the source (should versus must, some versus all,
+  may versus will), or a claim cited to a passage that does not contain it.
+- complete: the section covers each listed key point that the passages support. Fail only
+  when such a point is missing, or stated so vaguely that a reader would not learn it.
+- focused: the section stays on its heading. Fail material unrelated to the heading or
+  padding that says nothing. Background from the passages on the same subject is fine.
+For each failed criterion, the note names the sentence at fault and what is wrong with it.
 In feedback, tell the writer exactly what to change. Return only the requested JSON."""
 
 

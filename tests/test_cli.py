@@ -42,6 +42,9 @@ def test_eval_gate_and_json(tmp_path: Path, capsys: pytest.CaptureFixture[str]) 
     assert "gate: passed" in out
     data = json.loads(out_file.read_text())
     assert data["judge"]["cases"] == 24
+    assert data["judge_heldout"]["cases"] == 20
+    # disagreements are printed with the judge's reasons
+    assert "WRONG paraphrase-annotations: labelled pass, judged fail: supported:" in out
     assert data["recovery"]["unsafe_accepts"] == 0
 
 

@@ -8,7 +8,7 @@ import pytest
 import panel.graph
 from panel.cli import gate
 from panel.config import Settings
-from panel.eval.judge import cohen_kappa, evaluate_judge, load_golden
+from panel.eval.judge import JudgeReport, cohen_kappa, evaluate_judge, load_golden
 from panel.eval.recovery import evaluate_recovery, load_scenarios
 from panel.llm import FakeModel
 from panel.models import Usage, Verdict
@@ -18,12 +18,14 @@ from tests.conftest import ROOT
 EVAL = ROOT / "data" / "eval"
 
 
-def test_golden_set_is_balanced_enough_to_mean_something() -> None:
-    cases = load_golden(EVAL / "judge_golden.jsonl")
+@pytest.mark.parametrize("name", ["judge_golden.jsonl", "judge_heldout.jsonl"])
+def test_judge_sets_are_balanced_enough_to_mean_something(name: str) -> None:
+    cases = load_golden(EVAL / name)
     assert len(cases) >= 20
     assert len({c.id for c in cases}) == len(cases)
     passes = [c for c in cases if c.label == "pass"]
     assert 0.25 <= len(passes) / len(cases) <= 0.5
+    assert sum(c.mode == "paraphrase" for c in passes) >= 4
     assert all(c.criterion for c in cases if c.label == "fail")
 
 
@@ -43,6 +45,47 @@ async def test_fake_judge_numbers_are_stable(settings: Settings) -> None:
     assert report.by_mode["paraphrase"].correct == 0
     assert report.by_mode["distorted"].correct == 0
     assert report.accuracy == pytest.approx(0.625)
+
+
+def test_heldout_set_shares_no_draft_or_passage_with_the_golden_set() -> None:
+    golden = load_golden(EVAL / "judge_golden.jsonl")
+    heldout = load_golden(EVAL / "judge_heldout.jsonl")
+    assert not {c.draft for c in golden} & {c.draft for c in heldout}
+    golden_passages = {p.text for c in golden for p in c.passages}
+    assert not golden_passages & {p.text for c in heldout for p in c.passages}
+
+
+async def test_fake_judge_heldout_baseline(settings: Settings) -> None:
+    report = await evaluate_judge(EVAL / "judge_heldout.jsonl", FakeModel(), settings)
+    assert report.cases == 20
+    assert report.by_mode["distorted"].correct == 0  # still blind to changed details
+    assert report.accuracy == pytest.approx(0.65)
+
+
+def test_gate_checks_each_judge_set_separately() -> None:
+    limits = json.loads((EVAL / "thresholds.json").read_text())
+
+    def report(false_accept: float) -> JudgeReport:
+        return JudgeReport(
+            model="anthropic",
+            cases=20,
+            accuracy=0.9,
+            kappa=0.8,
+            false_accept_rate=false_accept,
+            false_reject_rate=0.0,
+            criterion_match=1.0,
+            unavailable=0,
+            calls=20,
+            input_tokens=0,
+            output_tokens=0,
+            by_mode={},
+            results=[],
+        )
+
+    assert gate({"golden": report(0.0), "heldout": report(0.0)}, None, limits) == []
+    problems = gate({"golden": report(0.0), "heldout": report(0.1)}, None, limits)
+    assert problems == ["heldout judge false accept rate 0.1 > 0.0"]
+    assert gate({"other": report(0.0)}, None, limits)
 
 
 async def test_every_recovery_scenario_passes(index: EvidenceIndex, settings: Settings) -> None:
@@ -66,11 +109,14 @@ async def test_recovery_eval_catches_a_pipeline_without_a_judge(
     assert report.unsafe_accepts > 0
     assert report.passed < report.scenarios
     limits = json.loads((EVAL / "thresholds.json").read_text())
-    assert gate(None, report, limits)
+    assert gate({}, report, limits)
 
 
 def test_gate_requires_thresholds_for_the_model() -> None:
     limits = json.loads((EVAL / "thresholds.json").read_text())
-    assert set(limits["judge"]) == {"fake", "anthropic"}
+    assert set(limits["judge"]) == {"golden", "heldout"}
+    for judge_set in limits["judge"].values():
+        assert set(judge_set) == {"fake", "anthropic"}
+        assert judge_set["anthropic"]["max_false_accept_rate"] == 0.0
     assert isinstance(limits["recovery"]["max_unsafe_accepts"], int)
     assert Path(EVAL / "recovery.jsonl").exists()
