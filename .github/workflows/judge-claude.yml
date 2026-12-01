@@ -1,0 +1,71 @@
+name: judge-claude
+
+# Scores the Claude judge on data/eval/judge_golden.jsonl. Runs only when started by hand
+# from the Actions tab, because every run makes paid API calls (about 22, see README).
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "Claude model for the judge"
+        required: true
+        default: "claude-sonnet-5-5"
+      effort:
+        description: "Effort level"
+        required: true
+        default: "medium"
+        type: choice
+        options: [low, medium, high]
+
+permissions:
+  contents: read
+
+# Never run two paid evaluations at once.
+concurrency:
+  group: judge-claude
+  cancel-in-progress: false
+
+jobs:
+  judge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the API key secret
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [ -z "$ANTHROPIC_API_KEY" ]; then
+            echo "::error::Add a repository secret named ANTHROPIC_API_KEY first."
+            exit 1
+          fi
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.13"
+          enable-cache: true
+
+      - name: Install
+        run: uv sync --locked --all-extras
+
+      - name: Score the Claude judge
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          PANEL_PROVIDER: anthropic
+          PANEL_ANTHROPIC_MODEL: ${{ inputs.model }}
+          PANEL_ANTHROPIC_EFFORT: ${{ inputs.effort }}
+        run: |
+          uv run panel eval --only judge --gate --json judge-claude.json | tee judge-claude.txt
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cat judge-claude.txt >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: judge-claude
+          path: |
+            judge-claude.json
+            judge-claude.txt
+          if-no-files-found: ignore

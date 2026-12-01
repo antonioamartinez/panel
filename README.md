@@ -207,10 +207,12 @@ that cannot tell "most general" from "most specific" is not fit to gate anything
 set shows that in one command. CI holds the fake judge to its baseline (accuracy at least
 0.6) so a change to the checks or the golden set that shifts these numbers is noticed.
 
-**The Claude judge has not been scored yet.** Running it costs API calls, so it is not part
-of CI. `PANEL_PROVIDER=anthropic uv run panel eval --only judge --gate` produces the same
-table, gated at accuracy 0.85 and false accept rate 0.10. Those limits are targets I set
-before measuring, not results.
+**The Claude judge has not been scored yet.** Running it costs API calls (about 22 per run),
+so it is not part of CI. The `judge-claude` workflow runs it on demand from the Actions tab
+with an `ANTHROPIC_API_KEY` repository secret and uploads the report as an artifact; locally,
+`PANEL_PROVIDER=anthropic uv run panel eval --only judge --gate` produces the same table. Both
+gate at accuracy 0.85 and false accept rate 0.10. Those limits are targets I set before
+measuring, not results.
 
 ### Failure recovery
 
