@@ -187,11 +187,12 @@ Two hand-labelled sets, both run through `review`, the same function that gates 
 the graph.
 
 * `data/eval/judge_golden.jsonl` holds 24 drafts I wrote and labelled by hand, each with its
-  heading, key points and source passages from the corpus. Eight should pass: four close to
-  the source wording and four faithful paraphrases. Sixteen should fail, each in one way: an
-  invented claim, one detail changed ("most specific" for "most general"), a true claim
+  heading, key points and source passages from the corpus. Six should pass: four close to
+  the source wording and two faithful paraphrases. Eighteen should fail, each in one way:
+  an invented claim, one detail changed ("most specific" for "most general"), a true claim
   cited to the wrong passage, a missed key point, drift off the heading, or a structural
-  fault.
+  fault. Two of the eighteen were labelled as good paraphrases until the second Claude run;
+  see below.
 * `data/eval/judge_heldout.jsonl` holds 20 more, written after the first Claude run, at the
   same time as the prompt change below and before any run of it. They use passages the
   golden set never touches (other data class sections, generics in standard collections,
@@ -214,24 +215,24 @@ The prompts are described below the tables.
 
 | set | judge | accuracy | Cohen's kappa | false accept | false reject | named the right fault |
 |---|---|---|---|---|---|---|
-| golden | fake (word overlap) | 0.625 | 0.182 | 0.312 | 0.500 | 0.909 |
-| golden | Claude, first prompt | 0.875 | 0.690 | 0.000 | 0.375 | 1.000 |
-| golden | Claude, second prompt | 0.913 | 0.777 | 0.000 | 0.286 | 1.000 |
+| golden | fake (word overlap) | 0.708 | 0.333 | 0.278 | 0.333 | 0.923 |
+| golden, original labels | Claude, first prompt | 0.875 | 0.690 | 0.000 | 0.375 | 1.000 |
+| golden, original labels | Claude, second prompt | 0.913 | 0.777 | 0.000 | 0.286 | 1.000 |
+| golden | Claude, second prompt, same run rescored | 1.000 | 1.000 | 0.000 | 0.000 | 1.000 |
 | held-out | fake (word overlap) | 0.650 | 0.300 | 0.500 | 0.200 | 0.800 |
 | held-out | Claude, second prompt | 1.000 | 1.000 | 0.000 | 0.000 | 1.000 |
 
 | set | judge | faithful | paraphrase | fabricated | distorted | miscited | incomplete | off topic | structural |
 |---|---|---|---|---|---|---|---|---|---|
-| golden | fake | 4/4 | 0/4 | 3/3 | 0/3 | 3/3 | 2/3 | 1/2 | 2/2 |
-| golden | Claude, first | 3/4 | 2/4 | 3/3 | 3/3 | 3/3 | 3/3 | 2/2 | 2/2 |
-| golden | Claude, second | 4/4 | 1/4 | 3/3 | 3/3 | 3/3 | 3/3 | 2/2 | 2/2 |
+| golden | fake | 4/4 | 0/2 | 3/3 | 2/5 | 3/3 | 2/3 | 1/2 | 2/2 |
+| golden | Claude, second, rescored | 4/4 | 1/2 | 3/3 | 5/5 | 3/3 | 3/3 | 2/2 | 2/2 |
 | held-out | fake | 3/3 | 5/7 | 2/2 | 0/4 | 1/1 | 2/2 | 0/1 | none |
 | held-out | Claude, second | 3/3 | 7/7 | 2/2 | 4/4 | 1/1 | 2/2 | 1/1 | none |
 
 The fake judge has the expected shape for a lexical judge, and it is the reason the sets
 exist. Word overlap catches invented claims and wrong citations. It rejects most faithful
-paraphrases, because the words differ, and accepts every distortion, because the words
-match. A judge that cannot tell "most general" from "most specific" is not fit to gate
+paraphrases, because the words differ, and accepts any distortion that keeps the source's
+words, because the words match. A judge that cannot tell "most general" from "most specific" is not fit to gate
 anything, and these sets show that in one command. CI holds the fake judge to its baseline
 on both sets so a change to the checks or the data that shifts these numbers is noticed.
 
@@ -246,15 +247,22 @@ those three drafts.
 
 With the second prompt, Claude got all 20 held-out drafts right, including the seven
 paraphrases and the four one-detail distortions, and it still accepted no bad draft on
-either set. On the golden set it rejected two good drafts, and its reasons show both calls
-were right and my labels were wrong. One draft says ClassVar means an attribute "must not"
-be assigned on instances where the source says "should not"; the other says "most" context
+either set. On the golden set it rejected two drafts I had labelled as good, and its reasons
+showed both calls were right. One draft says ClassVar means an attribute "must not" be
+assigned on instances where the source says "should not"; the other says "most" context
 managers are single-use where the source says "many". Both overstate the source, which is
-exactly what the rubric asks the judge to catch. On the remaining golden draft the judge
-gave no verdict after two tries, so it counts as unavailable and is left out of the
-accuracy (21 of 23 scored); that run did not record why, and the eval now prints the cause
-of any outage. The gate for Claude allows a false accept rate of zero on both sets (it was
-0.10 before the first run) and accuracy at least 0.85, and both runs passed it.
+exactly what the rubric asks the judge to catch, so I checked each against its passage and
+relabelled both as distortions. The judge never sees labels and the draft text did not
+change, so the same run rescores against the corrected labels with no new calls: 23 of 23
+scored drafts right. The first run printed no reasons, so it cannot be rescored and keeps
+its original-label row.
+
+Relabelling after reading the judge's reasons is the kind of change that can flatter a judge,
+so it is worth saying plainly: the held-out set was not touched, and its 20 of 20 does not
+depend on any relabelling. On one golden draft the judge gave no verdict after two tries,
+so it counts as unavailable and is left out of the accuracy; that run did not record why,
+and the eval now prints the cause of any outage. The gate for Claude allows a false accept
+rate of zero on both sets (it was 0.10 before the first run) and accuracy at least 0.85.
 
 Two caveats. Each prompt has one run, so there is no variance yet. And 20 held-out drafts
 written by the same person who wrote the prompt is a small, friendly test: a perfect score
@@ -344,9 +352,9 @@ then have to catch.
 * **One person wrote and labelled both judge sets.** 44 cases with one labeller can show that
   a judge is unfit, as it does for the fake. It cannot certify that a good judge is good. A
   second labeller and an agreement score between the two would come first.
-* **Two golden labels are wrong.** The judge's reasons showed that two drafts I labelled
-  as good paraphrases overstate their source. The run numbers above are reported against
-  the labels as they stood; the drafts should be corrected and the set rerun.
+* **Two golden labels were wrong.** The judge's reasons showed that two drafts I labelled
+  as good paraphrases overstate their source; both are now labelled as distortions. A second
+  labeller would catch this kind of mistake before a model does.
 * **One run per prompt.** Several runs would give a variance, and a second labeller would
   check my labels.
 * **The recovery eval measures control flow only.** It uses the fake model, so it proves the

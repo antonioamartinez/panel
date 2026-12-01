@@ -25,7 +25,7 @@ def test_judge_sets_are_balanced_enough_to_mean_something(name: str) -> None:
     assert len({c.id for c in cases}) == len(cases)
     passes = [c for c in cases if c.label == "pass"]
     assert 0.25 <= len(passes) / len(cases) <= 0.5
-    assert sum(c.mode == "paraphrase" for c in passes) >= 4
+    assert sum(c.mode == "paraphrase" for c in passes) >= 2
     assert all(c.criterion for c in cases if c.label == "fail")
 
 
@@ -43,8 +43,10 @@ async def test_fake_judge_numbers_are_stable(settings: Settings) -> None:
     assert report.by_mode["structural"].correct == 2
     assert report.by_mode["fabricated"].correct == 3
     assert report.by_mode["paraphrase"].correct == 0
-    assert report.by_mode["distorted"].correct == 0
-    assert report.accuracy == pytest.approx(0.625)
+    # Of the five distortions, it only "catches" the two relabelled paraphrases, and only
+    # because their wording differs from the source.
+    assert report.by_mode["distorted"].correct == 2
+    assert report.accuracy == pytest.approx(0.708)
 
 
 def test_heldout_set_shares_no_draft_or_passage_with_the_golden_set() -> None:
