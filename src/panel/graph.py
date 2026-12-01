@@ -1,0 +1,411 @@
+"""The LangGraph pipeline: plan, write in parallel, judge in parallel, retry or escalate.
+
+Work proceeds in rounds. In each round every open section is written (fan-out with `Send`),
+the drafts are gathered, every new draft is judged (fan-out again), and `decide` chooses,
+per section, between another attempt with feedback and escalation. Rounds repeat until every
+section is accepted or escalated, which `max_attempts` guarantees.
+
+Nothing in a node raises for an expected failure. Timeouts, provider errors, invalid output,
+refusals, missing evidence and rejections all become a typed `Failure` on the attempt that
+hit it, and the routing reads those records. An exception escaping a node is a bug.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import operator
+from typing import Annotated, Any, Literal, TypedDict
+
+from langgraph.graph import END, START, StateGraph
+from langgraph.graph.state import CompiledStateGraph
+from langgraph.types import Send
+from pydantic import BaseModel
+
+from panel.brief import build_report
+from panel.checks import structural_issues
+from panel.config import Settings
+from panel.llm.base import (
+    LanguageModel,
+    MalformedOutputError,
+    ModelCall,
+    ProviderError,
+    RefusedError,
+    Role,
+)
+from panel.models import (
+    Attempt,
+    DraftOutput,
+    Failure,
+    FailureKind,
+    Issue,
+    JudgeOutput,
+    PlanOutput,
+    RunReport,
+    SectionRecord,
+    SectionStatus,
+    Subtask,
+    Usage,
+    Verdict,
+)
+from panel.policy import Escalate, next_action
+from panel.prompts import (
+    JUDGE_SYSTEM,
+    PLANNER_SYSTEM,
+    WRITER_SYSTEM,
+    JudgeContext,
+    Passage,
+    PlanContext,
+    WriteContext,
+    render_judge,
+    render_plan,
+    render_write,
+)
+from panel.retrieval import EvidenceIndex
+
+
+def merge_sections(
+    left: dict[str, SectionRecord], right: dict[str, SectionRecord]
+) -> dict[str, SectionRecord]:
+    """Parallel branches each write only their own section id, so a shallow merge is safe."""
+    return {**left, **right}
+
+
+class WriteJob(TypedDict):
+    record: SectionRecord
+    feedback: str | None
+
+
+class JudgeJob(TypedDict):
+    record: SectionRecord
+
+
+class RunState(TypedDict, total=False):
+    task: str
+    title: str
+    order: list[str]  # section ids in plan order
+    sections: Annotated[dict[str, SectionRecord], merge_sections]
+    plan_failures: Annotated[list[Failure], operator.add]
+    plan_usage: Usage
+    retries: list[WriteJob]  # overwritten by `decide` each round
+    round: int
+    report: RunReport
+
+
+Update = dict[str, Any]
+
+
+class Pipeline:
+    def __init__(self, model: LanguageModel, index: EvidenceIndex, settings: Settings) -> None:
+        self.model = model
+        self.index = index
+        self.settings = settings
+        self.graph = self._build()
+
+    # ---- public ---------------------------------------------------------------------
+
+    async def run(self, task: str) -> RunReport:
+        report, _ = await self.run_with_records(task)
+        return report
+
+    async def run_with_records(self, task: str) -> tuple[RunReport, list[SectionRecord]]:
+        """Run the graph; also return the full per-section records (drafts, evidence, verdicts)."""
+        s = self.settings
+        # plan and assemble, plus four supersteps per round (write, collect, judge, decide).
+        limit = 4 * s.max_attempts + 6
+        state = await self.graph.ainvoke(
+            {"task": task, "round": 0},
+            config={"recursion_limit": limit, "max_concurrency": s.max_concurrency},
+        )
+        report = state["report"]
+        assert isinstance(report, RunReport)
+        records = [state["sections"][sid] for sid in state.get("order", [])]
+        return report, records
+
+    # ---- graph ----------------------------------------------------------------------
+
+    def _build(self) -> CompiledStateGraph[RunState, None, RunState, RunState]:
+        g = StateGraph(RunState)
+        g.add_node("plan", self.plan)
+        g.add_node("write", self.write, input_schema=WriteJob)
+        g.add_node("collect", self.collect)
+        g.add_node("judge", self.judge, input_schema=JudgeJob)
+        g.add_node("decide", self.decide)
+        g.add_node("assemble", self.assemble)
+
+        g.add_edge(START, "plan")
+        g.add_conditional_edges("plan", self.after_plan, ["write", "assemble"])
+        g.add_edge("write", "collect")
+        g.add_conditional_edges("collect", self.after_collect, ["judge", "decide"])
+        g.add_edge("judge", "decide")
+        g.add_conditional_edges("decide", self.after_decide, ["write", "assemble"])
+        g.add_edge("assemble", END)
+        return g.compile()
+
+    # ---- nodes ----------------------------------------------------------------------
+
+    async def plan(self, state: RunState) -> Update:
+        s = self.settings
+        failures: list[Failure] = []
+        usage = Usage()
+        feedback: str | None = None
+        for _ in range(s.plan_attempts):
+            ctx = PlanContext(task=state["task"], max_subtasks=s.max_subtasks, feedback=feedback)
+            plan, failure, used = await call_model(
+                self.model,
+                self.settings.call_timeout_s,
+                "planner",
+                "plan",
+                PLANNER_SYSTEM,
+                render_plan(ctx),
+                PlanOutput,
+                ctx,
+            )
+            usage = usage + used
+            if plan is not None and len(plan.subtasks) > s.max_subtasks:
+                failure = Failure(
+                    kind=FailureKind.MALFORMED_OUTPUT,
+                    detail=f"{len(plan.subtasks)} sections; the limit is {s.max_subtasks}",
+                )
+            elif plan is not None:
+                records = {st.id: SectionRecord(subtask=st) for st in plan.subtasks}
+                return {
+                    "title": plan.title,
+                    "order": list(records),
+                    "sections": records,
+                    "plan_failures": failures,
+                    "plan_usage": usage,
+                    "round": 1,
+                }
+            assert failure is not None
+            failures.append(failure)
+            if not failure.retryable:
+                break
+            feedback = failure.detail
+        return {"order": [], "sections": {}, "plan_failures": failures, "plan_usage": usage}
+
+    async def write(self, state: WriteJob) -> Update:
+        # LangGraph calls nodes with a positional `state`; here it is one section's job.
+        job = state
+        s = self.settings
+        record = job["record"]
+        st = record.subtask
+        number = len(record.attempts) + 1
+        evidence = self.index.evidence(st.query, s.top_k, s.min_evidence_coverage)
+        if not evidence:
+            failure = Failure(
+                kind=FailureKind.NO_EVIDENCE, detail=f"no passage in the corpus covers {st.query!r}"
+            )
+            attempt = Attempt(number=number, feedback=job["feedback"], failure=failure)
+            return self._record(record, attempt, SectionStatus.FAILED)
+
+        ctx = WriteContext(
+            subtask=st,
+            passages=Passage.from_chunks(evidence),
+            min_words=s.min_words,
+            max_words=s.max_words,
+            feedback=job["feedback"],
+        )
+        draft, call_failure, usage = await call_model(
+            self.model,
+            self.settings.call_timeout_s,
+            "writer",
+            st.id,
+            WRITER_SYSTEM,
+            render_write(ctx),
+            DraftOutput,
+            ctx,
+        )
+        attempt = Attempt(
+            number=number,
+            feedback=job["feedback"],
+            evidence=evidence,
+            draft=draft,
+            failure=call_failure,
+            usage=usage,
+        )
+        status = SectionStatus.DRAFTED if draft is not None else SectionStatus.FAILED
+        return self._record(record, attempt, status)
+
+    def collect(self, state: RunState) -> Update:
+        """Join point: runs once per round, after every parallel writer has finished."""
+        return {}
+
+    async def judge(self, state: JudgeJob) -> Update:
+        record = state["record"]
+        attempt = record.last
+        assert attempt is not None
+        assert attempt.draft is not None
+        passages = Passage.from_chunks(attempt.evidence)
+        verdict, usage = await review(
+            self.model, self.settings, record.subtask, passages, attempt.draft
+        )
+        rejected = None
+        if not verdict.passed:
+            rejected = Failure(
+                kind=FailureKind.REJECTED,
+                detail="; ".join(f"{i.criterion}: {i.detail}" for i in verdict.issues),
+            )
+        judged = attempt.model_copy(
+            update={"verdict": verdict, "failure": rejected, "usage": attempt.usage + usage}
+        )
+        status = SectionStatus.ACCEPTED if verdict.passed else SectionStatus.FAILED
+        return {
+            "sections": {
+                record.subtask.id: record.model_copy(
+                    update={"attempts": [*record.attempts[:-1], judged], "status": status}
+                )
+            }
+        }
+
+    def decide(self, state: RunState) -> Update:
+        escalated: dict[str, SectionRecord] = {}
+        retries: list[WriteJob] = []
+        for sid in state["order"]:
+            record = state["sections"][sid]
+            if record.status is not SectionStatus.FAILED:
+                continue
+            action = next_action(record, self.settings.max_attempts)
+            if isinstance(action, Escalate):
+                escalated[sid] = record.model_copy(
+                    update={"status": SectionStatus.ESCALATED, "escalation": action.reason}
+                )
+            else:
+                retries.append(WriteJob(record=record, feedback=action.feedback))
+        return {
+            "sections": escalated,
+            "retries": retries,
+            "round": state["round"] + (1 if retries else 0),
+        }
+
+    def assemble(self, state: RunState) -> Update:
+        order = state.get("order", [])
+        records = [state["sections"][sid] for sid in order]
+        failures = state.get("plan_failures", [])
+        reason = None
+        if not order:
+            last = failures[-1] if failures else None
+            reason = f"planning failed: {last.kind}: {last.detail}" if last else "empty plan"
+        report = build_report(
+            title=state.get("title", state["task"]),
+            records=records,
+            planned=bool(order),
+            rounds=state.get("round", 0),
+            plan_usage=state.get("plan_usage", Usage()),
+            plan_failures=failures,
+            reason=reason,
+        )
+        return {"report": report}
+
+    # ---- routing --------------------------------------------------------------------
+
+    def after_plan(self, state: RunState) -> list[Send] | Literal["assemble"]:
+        if not state.get("order"):
+            return "assemble"
+        return [
+            Send("write", WriteJob(record=state["sections"][sid], feedback=None))
+            for sid in state["order"]
+        ]
+
+    def after_collect(self, state: RunState) -> list[Send] | Literal["decide"]:
+        jobs = [
+            Send("judge", JudgeJob(record=state["sections"][sid]))
+            for sid in state["order"]
+            if state["sections"][sid].status is SectionStatus.DRAFTED
+        ]
+        return jobs or "decide"
+
+    def after_decide(self, state: RunState) -> list[Send] | Literal["assemble"]:
+        retries = state.get("retries", [])
+        if not retries:
+            return "assemble"
+        return [Send("write", job) for job in retries]
+
+    # ---- helpers --------------------------------------------------------------------
+
+    @staticmethod
+    def _record(record: SectionRecord, attempt: Attempt, status: SectionStatus) -> Update:
+        updated = record.model_copy(
+            update={"attempts": [*record.attempts, attempt], "status": status}
+        )
+        return {"sections": {record.subtask.id: updated}}
+
+
+async def call_model[T: BaseModel](
+    model: LanguageModel,
+    timeout_s: float,
+    role: Role,
+    key: str,
+    system: str,
+    prompt: str,
+    output: type[T],
+    ctx: BaseModel,
+) -> tuple[T | None, Failure | None, Usage]:
+    """One model call under a deadline. Expected failures come back as data, not exceptions."""
+    call = ModelCall(role=role, key=key, system=system, prompt=prompt, output=output, context=ctx)
+    failed = Usage(calls=1)
+    try:
+        async with asyncio.timeout(timeout_s):
+            reply = await model.complete(call)
+    except TimeoutError:
+        return None, Failure(kind=FailureKind.TIMEOUT, detail=f"no reply in {timeout_s}s"), failed
+    except ProviderError as exc:
+        return None, Failure(kind=FailureKind.PROVIDER_ERROR, detail=str(exc)), failed
+    except RefusedError as exc:
+        return None, Failure(kind=FailureKind.REFUSED, detail=str(exc)), failed
+    except MalformedOutputError as exc:
+        return None, Failure(kind=FailureKind.MALFORMED_OUTPUT, detail=str(exc)), failed
+    usage = Usage(calls=1, input_tokens=reply.input_tokens, output_tokens=reply.output_tokens)
+    return reply.value, None, usage
+
+
+async def review(
+    model: LanguageModel,
+    settings: Settings,
+    subtask: Subtask,
+    passages: list[Passage],
+    draft: DraftOutput,
+) -> tuple[Verdict, Usage]:
+    """Judge one draft: deterministic checks first, then the model against the rubric.
+
+    Shared by the pipeline and the judge-agreement eval, so the eval measures exactly the
+    code path that gates real drafts.
+    """
+    s = settings
+    usage = Usage()
+    # Cheap, certain checks first. A draft that cites a passage it was never given does not
+    # need a model to reject it.
+    issues = structural_issues(draft, len(passages), min_words=s.min_words, max_words=s.max_words)
+    if issues:
+        return Verdict(passed=False, issues=issues, feedback=_feedback(issues)), usage
+
+    ctx = JudgeContext(subtask=subtask, passages=passages, draft=draft)
+    result: JudgeOutput | None = None
+    failure: Failure | None = None
+    for _ in range(s.judge_attempts):
+        result, failure, used = await call_model(
+            model,
+            s.call_timeout_s,
+            "judge",
+            subtask.id,
+            JUDGE_SYSTEM,
+            render_judge(ctx),
+            JudgeOutput,
+            ctx,
+        )
+        usage = usage + used
+        if result is not None or (failure is not None and not failure.retryable):
+            break
+    if result is None:
+        # The judge is down, not the writer. Keep a draft that passed every deterministic
+        # check, but mark it unverified so the run reports PARTIAL instead of COMPLETE.
+        return Verdict(passed=True, verified=False, judge_failure=failure), usage
+    issues = [
+        Issue(criterion=r.criterion, detail=r.note or "failed")
+        for r in result.results
+        if not r.passed
+    ]
+    return Verdict(passed=not issues, issues=issues, feedback=result.feedback), usage
+
+
+def _feedback(issues: list[Issue]) -> str:
+    return "Fix these problems: " + "; ".join(i.detail for i in issues)
