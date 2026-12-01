@@ -1,0 +1,215 @@
+"""Command line: run a brief, run the evals, or print the graph."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from panel.config import DEMO_TASK, Settings
+from panel.eval.judge import JudgeReport, evaluate_judge
+from panel.eval.recovery import RecoveryReport, evaluate_recovery, load_scenarios
+from panel.graph import Pipeline
+from panel.llm import FakeModel, FaultInjector, build_model
+from panel.models import RunReport
+from panel.retrieval import EvidenceIndex
+
+EVAL_DIR = Path("data/eval")
+
+
+def _settings(args: argparse.Namespace) -> Settings:
+    settings = Settings()
+    if getattr(args, "provider", None):
+        settings = settings.model_copy(update={"provider": args.provider})
+    return settings
+
+
+def _trace(report: RunReport) -> str:
+    rows = [("section", "status", "attempts", "failures")]
+    for s in report.sections:
+        status = s.status.value + ("" if s.verified or s.status != "accepted" else " (unverified)")
+        rows.append((s.id, status, str(s.attempts), ", ".join(f.value for f in s.failures) or "-"))
+    widths = [max(len(r[i]) for r in rows) for i in range(4)]
+    lines = ["  ".join(c.ljust(w) for c, w in zip(r, widths, strict=True)).rstrip() for r in rows]
+    u = report.usage
+    lines.append(
+        f"\nrun {report.status.value} in {report.rounds} round(s), {u.calls} model calls, "
+        f"{u.input_tokens} input / {u.output_tokens} output tokens"
+    )
+    if report.plan_failures:
+        lines.append(f"planner failures: {', '.join(f.value for f in report.plan_failures)}")
+    if report.reason:
+        lines.append(f"reason: {report.reason}")
+    return "\n".join(lines)
+
+
+async def _run(args: argparse.Namespace) -> int:
+    settings = _settings(args)
+    index = EvidenceIndex.from_directory(settings.corpus_dir)
+    model = build_model(settings)
+    task = args.task or DEMO_TASK
+    if args.scenario:
+        scenarios = {s.id: s for s in load_scenarios(EVAL_DIR / "recovery.jsonl")}
+        if args.scenario not in scenarios:
+            print(f"unknown scenario {args.scenario!r}; choose from {sorted(scenarios)}")
+            return 2
+        scenario = scenarios[args.scenario]
+        model = FaultInjector(model, scenario.faults)
+        task = args.task or scenario.task
+        settings = settings.model_copy(update={"call_timeout_s": 0.5})
+    report = await Pipeline(model, index, settings).run(task)
+    if args.json:
+        print(report.model_dump_json(indent=2))
+    else:
+        print(report.markdown or "(no brief)")
+        print(_trace(report))
+    return 0 if report.status != "failed" else 1
+
+
+def _check(name: str, value: float, limit: float, *, at_most: bool) -> str | None:
+    ok = value <= limit if at_most else value >= limit
+    return None if ok else f"{name} {value} {'>' if at_most else '<'} {limit}"
+
+
+def gate(
+    judge: JudgeReport | None, recovery: RecoveryReport | None, limits: dict[str, Any]
+) -> list[str]:
+    problems: list[str | None] = []
+    if recovery is not None:
+        r = limits["recovery"]
+        rate = recovery.passed / recovery.scenarios if recovery.scenarios else 0.0
+        problems += [
+            _check("recovery pass rate", rate, r["min_pass_rate"], at_most=False),
+            _check(
+                "unsafe accepts", recovery.unsafe_accepts, r["max_unsafe_accepts"], at_most=True
+            ),
+            _check(
+                "attempt bound violations",
+                recovery.bound_violations,
+                r["max_bound_violations"],
+                at_most=True,
+            ),
+            _check(
+                "spurious escalations",
+                recovery.spurious_escalations,
+                r["max_spurious_escalations"],
+                at_most=True,
+            ),
+        ]
+    if judge is not None:
+        j = limits["judge"].get(judge.model)
+        if j is None:
+            problems.append(f"no judge thresholds for model {judge.model!r}")
+        else:
+            problems += [
+                _check("judge accuracy", judge.accuracy, j["min_accuracy"], at_most=False),
+                _check(
+                    "judge false accept rate",
+                    judge.false_accept_rate,
+                    j["max_false_accept_rate"],
+                    at_most=True,
+                ),
+            ]
+    return [p for p in problems if p]
+
+
+def _print_judge(r: JudgeReport) -> None:
+    print(f"judge agreement ({r.model}, {r.cases} hand-labelled drafts)")
+    print(
+        f"  accuracy {r.accuracy:.3f}  kappa {r.kappa:.3f}  false accept {r.false_accept_rate:.3f}"
+        f"  false reject {r.false_reject_rate:.3f}  named the fault {r.criterion_match:.3f}"
+    )
+    if r.unavailable:
+        print(f"  judge unavailable on {r.unavailable} case(s)")
+    for mode, s in r.by_mode.items():
+        print(f"  {mode:<12} {s.correct}/{s.cases}")
+
+
+def _print_recovery(r: RecoveryReport) -> None:
+    print(f"failure recovery ({r.scenarios} fault scenarios, real graph, fake model)")
+    print(
+        f"  scenarios passed {r.passed}/{r.scenarios}  recovered {r.recovery_rate:.3f}"
+        f"  escalation recall {r.escalation_recall:.3f}  spurious escalations"
+        f" {r.spurious_escalations}  unsafe accepts {r.unsafe_accepts}"
+    )
+    print(f"  model calls per run: {r.mean_calls} mean, {r.clean_calls} with no faults")
+    for res in r.results:
+        if not res.passed:
+            print(f"  FAIL {res.id}: {'; '.join(res.mismatches + res.unsafe_accepts)}")
+
+
+async def _evaluate(
+    args: argparse.Namespace,
+) -> tuple[JudgeReport | None, RecoveryReport | None]:
+    settings = _settings(args)
+    judge = recovery = None
+    if args.only in (None, "judge"):
+        model = build_model(settings)
+        judge = await evaluate_judge(EVAL_DIR / "judge_golden.jsonl", model, settings)
+    if args.only in (None, "recovery"):
+        index = EvidenceIndex.from_directory(settings.corpus_dir)
+        recovery = await evaluate_recovery(EVAL_DIR / "recovery.jsonl", index, settings)
+    return judge, recovery
+
+
+def _eval(args: argparse.Namespace) -> int:
+    judge, recovery = asyncio.run(_evaluate(args))
+    if judge:
+        _print_judge(judge)
+    if recovery:
+        _print_recovery(recovery)
+    if args.json:
+        out = {
+            "judge": judge.model_dump(mode="json") if judge else None,
+            "recovery": recovery.model_dump(mode="json") if recovery else None,
+        }
+        Path(args.json).write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
+    if args.gate:
+        limits = json.loads((EVAL_DIR / "thresholds.json").read_text(encoding="utf-8"))
+        problems = gate(judge, recovery, limits)
+        for p in problems:
+            print(f"gate: {p}")
+        print("gate: passed" if not problems else "gate: FAILED")
+        return 1 if problems else 0
+    return 0
+
+
+def _graph(_: argparse.Namespace) -> int:
+    settings = Settings()
+    index = EvidenceIndex.from_directory(settings.corpus_dir)
+    print(Pipeline(FakeModel(), index, settings).graph.get_graph().draw_mermaid())
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="panel", description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    run = sub.add_parser("run", help="write a brief")
+    run.add_argument("task", nargs="?", help="'Title: section; section; ...' (default: demo)")
+    run.add_argument("--provider", choices=["fake", "anthropic"])
+    run.add_argument("--scenario", help="inject the faults of a recovery scenario")
+    run.add_argument("--json", action="store_true", help="print the run report as JSON")
+
+    ev = sub.add_parser("eval", help="judge agreement and failure recovery")
+    ev.add_argument("--provider", choices=["fake", "anthropic"], help="model for the judge eval")
+    ev.add_argument("--only", choices=["judge", "recovery"])
+    ev.add_argument("--json", metavar="PATH", help="write the full report as JSON")
+    ev.add_argument("--gate", action="store_true", help="exit 1 if a threshold is missed")
+
+    sub.add_parser("graph", help="print the graph as mermaid")
+
+    args = parser.parse_args(argv)
+    if args.command == "run":
+        return asyncio.run(_run(args))
+    if args.command == "eval":
+        return _eval(args)
+    return _graph(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
