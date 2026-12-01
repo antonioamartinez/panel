@@ -1,0 +1,52 @@
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from panel.cli import main
+from tests.conftest import ROOT
+
+
+@pytest.fixture(autouse=True)
+def _in_repo_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(ROOT)
+    for key in list(os.environ):
+        if key.startswith("PANEL_"):
+            monkeypatch.delenv(key)
+
+
+def test_run_prints_the_brief_and_trace(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["run"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("# Brief for a team adopting type hints")
+    assert "run complete in 1 round(s), 9 model calls" in out
+
+
+def test_run_with_a_fault_scenario(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["run", "--scenario", "writer-refusal", "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "partial"
+
+
+def test_unknown_scenario(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["run", "--scenario", "nope"]) == 2
+
+
+def test_eval_gate_and_json(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    out_file = tmp_path / "report.json"
+    assert main(["eval", "--gate", "--json", str(out_file)]) == 0
+    out = capsys.readouterr().out
+    assert "gate: passed" in out
+    data = json.loads(out_file.read_text())
+    assert data["judge"]["cases"] == 24
+    assert data["recovery"]["unsafe_accepts"] == 0
+
+
+def test_graph_prints_mermaid(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["graph"]) == 0
+    out = capsys.readouterr().out
+    assert "plan -.-> write" in out
+    assert "decide -.-> write" in out
