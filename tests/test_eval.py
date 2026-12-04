@@ -6,12 +6,22 @@ from pathlib import Path
 import pytest
 
 import panel.graph
+import panel.llm.fake
 from panel.cli import gate
-from panel.config import Settings
+from panel.config import DEMO_TASK, Settings
 from panel.eval.judge import JudgeReport, cohen_kappa, evaluate_judge, load_golden
 from panel.eval.recovery import evaluate_recovery, load_scenarios
+from panel.graph import Pipeline
 from panel.llm import FakeModel, Fault, FaultInjector, FaultKind
-from panel.models import Usage, Verdict
+from panel.models import (
+    RUBRIC,
+    CriterionResult,
+    JudgeOutput,
+    RunStatus,
+    SectionStatus,
+    Usage,
+    Verdict,
+)
 from panel.retrieval import EvidenceIndex
 from tests.conftest import ROOT
 
@@ -122,6 +132,44 @@ async def test_recovery_eval_catches_a_pipeline_without_a_judge(
     assert report.passed < report.scenarios
     limits = json.loads((EVAL / "thresholds.json").read_text())
     assert gate({}, report, limits)
+
+
+async def test_nothing_ships_when_the_judge_rejects_everything(
+    index: EvidenceIndex, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mirror negative control: with a judge that fails every draft, no draft may ship.
+
+    The judge model is replaced, not `review`, so the deterministic checks, the judge
+    retry and the verdict parsing all run. Any accepted section that the model judge saw
+    would mean a path around the judge.
+    """
+
+    def reject_all(ctx: object) -> JudgeOutput:
+        results = [CriterionResult(criterion=c, passed=False, note="rejected") for c in RUBRIC]
+        return JudgeOutput(results=results, feedback="rejected")
+
+    monkeypatch.setattr(panel.llm.fake, "judge", reject_all)
+
+    report = await Pipeline(FakeModel(), index, settings).run(DEMO_TASK)
+    assert report.sections
+    assert report.status is RunStatus.FAILED
+    for section in report.sections:
+        assert section.status is SectionStatus.ESCALATED
+        assert section.attempts == settings.max_attempts
+    brief = report.markdown
+    assert "## Sources" not in brief
+    _, open_items = brief.split("## Open items")
+    assert all(s.title in open_items for s in report.sections)
+
+    # Under every injected fault too. The one allowed exception is a section the judge
+    # never answered on (it was down), which ships marked unverified by design.
+    for scenario in load_scenarios(EVAL / "recovery.jsonl"):
+        model = FaultInjector(FakeModel(), scenario.faults)
+        faulted = await Pipeline(model, index, settings).run(scenario.task)
+        shipped = [
+            s.id for s in faulted.sections if s.status is SectionStatus.ACCEPTED and s.verified
+        ]
+        assert shipped == [], scenario.id
 
 
 def test_gate_requires_thresholds_for_the_model() -> None:
