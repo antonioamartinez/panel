@@ -192,7 +192,9 @@ flowchart TD
   finished, so judging starts from a consistent view of all drafts.
 * **judge** runs in parallel for every new draft. Deterministic checks come first: a marker
   pointing at a passage that was never provided, an uncited sentence, or a length outside
-  the budget rejects the draft with no model call. Drafts that pass go to the model judge,
+  the budget rejects the draft with no model call. A marker counts only when it stands on
+  its own, so indexing such as `xs[2]` or anything inside backticks can't pass for a
+  citation. Drafts that pass go to the model judge,
   which scores three criteria (`supported`, `complete`, `focused`) and writes feedback.
 * **decide** reads each failed section and returns, per section, either `Retry(feedback)`
   or `Escalate(reason)`. Retries fan out to `write` again as the next round.

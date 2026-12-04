@@ -12,20 +12,45 @@ overlap and a human disagree.
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from panel.models import DraftOutput, Issue, Subtask
 from panel.text import split_sentences, tokenize, word_count
 
-MARKER_RE = re.compile(r"\[(\d+)\]")
+_CODE_SPAN_RE = re.compile(r"`[^`\n]*`")
+# A citation is a run of [n] markers that is not glued to the word before it. Indexing such as
+# xs[2] or items[0] is code, not a citation, so it must not satisfy the "every sentence is
+# cited" check or be renumbered as a source.
+_MARKER_RUN_RE = re.compile(r"(?<![\w\])])(?:\[\d+\])+")
+_NUMBER_RE = re.compile(r"\[(\d+)\]")
+
+
+def _marker_runs(text: str) -> list[tuple[int, int]]:
+    # Blank out inline code so a marker-shaped index inside backticks never counts.
+    masked = _CODE_SPAN_RE.sub(lambda m: " " * len(m.group()), text)
+    return [m.span() for m in _MARKER_RUN_RE.finditer(masked)]
+
+
+def replace_markers(text: str, replace: Callable[[int], str]) -> str:
+    """Rewrites each citation marker with `replace(n)`, leaving code-like brackets alone."""
+    out: list[str] = []
+    last = 0
+    for start, end in _marker_runs(text):
+        out.append(text[last:start])
+        out.extend(replace(int(n)) for n in _NUMBER_RE.findall(text[start:end]))
+        last = end
+    out.append(text[last:])
+    return "".join(out)
 
 
 def strip_markers(text: str) -> str:
-    return " ".join(MARKER_RE.sub("", text).split())
+    return " ".join(replace_markers(text, lambda _: "").split())
 
 
 def markers(text: str) -> list[int]:
-    return [int(m) for m in MARKER_RE.findall(text)]
+    return [
+        int(n) for start, end in _marker_runs(text) for n in _NUMBER_RE.findall(text[start:end])
+    ]
 
 
 def draft_sentences(body: str) -> list[str]:

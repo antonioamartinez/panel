@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Sequence
 
-from panel.checks import MARKER_RE
+from panel.checks import replace_markers
 from panel.models import (
     TERMINAL,
     Failure,
@@ -40,8 +39,7 @@ def render_markdown(title: str, records: Sequence[SectionRecord]) -> str:
             continue
         evidence = last.evidence
 
-        def renumber(match: re.Match[str], evidence: list[Chunk] = evidence) -> str:
-            n = int(match.group(1))
+        def renumber(n: int, evidence: list[Chunk] = evidence) -> str:
             if not 1 <= n <= len(evidence):
                 return "[?]"  # unreachable past the structural checks; never crash the brief
             chunk = evidence[n - 1]
@@ -50,7 +48,7 @@ def render_markdown(title: str, records: Sequence[SectionRecord]) -> str:
                 sources.append(chunk)
             return f"[{numbers[chunk.id]}]"
 
-        body = MARKER_RE.sub(renumber, last.draft.body)
+        body = replace_markers(last.draft.body, renumber)
         note = "" if record.verified else "\n\n*Not reviewed by the model judge (it was down).*"
         out.append(f"## {record.subtask.title}\n\n{body}{note}")
 
