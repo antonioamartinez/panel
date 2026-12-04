@@ -1,19 +1,120 @@
 # panel
 
-A multi-agent pipeline built on LangGraph that writes a short technical brief from a
-document corpus. A planner splits the task into sections. Writers draft every section in
-parallel, citing only the passages they were given. A judge scores each draft against a
-rubric. Rejected drafts go back to their writer with the judge's notes.
+Multi-agent LLM pipelines fail in ordinary ways: a call times out, the provider returns a
+529, the model sends broken JSON, or a draft cites a passage that never said what the draft
+claims. Most pipelines either crash on these or ship the output without saying which parts
+were checked. panel is a LangGraph pipeline that writes a short cited technical brief from a
+document corpus. It is built so that each of those failures is handled within a fixed
+budget and shows up in the run report, and two evaluations gate every commit to prove it.
 
-The point of the project is the failure handling, not the happy path. Every model call can
-time out, error, refuse or return broken JSON, and every draft can be wrong. Each of those
-outcomes is a typed state the graph routes on. Retries are bounded, and a section that
-cannot be written is escalated with a reason instead of sinking the run. Two evaluations
-run on every commit and can fail the build: one checks the judge against hand labels, and
-one injects faults into the real graph and checks that it recovers.
+## Design
 
-The default configuration needs no API key and no network. Claude plugs in through the
-official Anthropic SDK behind the same interface.
+A planner splits the task into independent sections. Writers draft every section in
+parallel through LangGraph's `Send`, each citing only the BM25 passages it was given. A
+draft goes through deterministic checks first (a citation to a passage that was never
+provided, an uncited sentence, a length outside the budget), and only drafts that pass
+reach a model judge, which scores them against a rubric. A `decide` step applies a pure
+retry policy to every failed section: retry with feedback specific to the failure, or
+escalate with a reason. The brief ships with what was accepted plus an "Open items" list
+naming what was not and why.
+
+The main trade-offs, each written up as a short ADR in
+[docs/architecture.md](docs/architecture.md) with a component diagram:
+
+* The graph runs in rounds with a barrier rather than an independent loop per section. The
+  attempt budget and recursion limit are simple to reason about and one step sees every
+  failure at once; the price is that a fast section waits for the slowest writer in its
+  round.
+* Expected failures are typed data, never exceptions. Refusals and missing evidence
+  escalate on first sight, since a retry cannot change them. Everything else retries up to
+  `PANEL_MAX_ATTEMPTS` and then escalates.
+* When the judge is down, a draft that passed every deterministic check ships marked
+  unverified and the run is reported `partial`. I would rather keep the work and label it
+  than ship nothing.
+* Claude and an offline fake sit behind one `LanguageModel` interface, and the fake goes
+  through the same JSON validation. CI needs no key or network, but what CI measures is
+  control flow, not writing quality.
+
+## How it is tested
+
+CI (`.github/workflows/ci.yml`) runs on every push to main and every pull request, on
+Python 3.12 and 3.13: `ruff format --check`, `ruff check`, `mypy --strict`, pytest with
+coverage, then `panel eval --gate`. A second job builds the Docker image and smoke-tests
+it: the demo run must print `run complete`, and the recovery eval must pass its gate inside
+the container. A failure in any step fails the build.
+
+`panel eval --gate` checks two evaluations against `data/eval/thresholds.json` and exits
+non-zero if either misses.
+
+The failure-recovery eval injects faults into the real graph (timeouts, provider errors,
+truncated JSON, refusals, phantom citations, fabricated sentences with valid citations)
+across 16 scenarios. The gate requires every scenario to reach its expected outcome, with
+zero unsafe accepts (a fabricated claim, or a citation to a passage the writer never got,
+reaching the brief), zero attempt-bound violations and zero spurious escalations. A negative-control test swaps in a judge that
+approves everything and asserts that the gate then fails, which shows the eval catches the
+failure it exists for.
+
+The judge-agreement eval runs `review`, the same function that gates drafts inside the
+graph, over 44 hand-labelled drafts in two sets: 24 golden and 20 held out. In CI it uses
+the word-overlap fake judge. The tests pin its exact baseline and the gate holds it to
+floors (accuracy at least 0.6 on both sets, false accept rate at most 0.35 on golden and
+0.55 on held-out), so a change to the checks or the data that shifts these numbers fails
+the build. The Claude judge runs on demand in a separate workflow because it costs API
+calls; its gate is accuracy at least 0.85 and zero false accepts on both sets.
+
+Today the recovery eval passes 16 of 16 scenarios with no unsafe accepts. The fake judge
+scores 0.708 accuracy on the golden set and 0.650 on the held-out set. The Claude judge
+(`claude-sonnet-5-5`, current prompt) got all 20 held-out drafts right and accepted no bad
+draft on either set. The tables, the prompt change between the two Claude runs, and the
+caveats are under [Evaluation](#evaluation).
+
+## Running it
+
+You need Python 3.12 or newer and [uv](https://docs.astral.sh/uv/). The default
+configuration uses the fake model and needs no API key and no network; Claude plugs in
+through the official Anthropic SDK behind the same interface.
+
+```bash
+uv sync --all-extras                     # create .venv from the lockfile
+uv run panel run                         # the demo brief below, fake model
+uv run panel run --scenario judge-down   # replay any fault scenario from the eval
+uv run panel eval --gate                 # judge agreement and failure recovery, gated
+uv run panel graph                       # print the compiled graph as mermaid
+uv run pytest                            # tests (no network, no keys)
+```
+
+With Claude:
+
+```bash
+export ANTHROPIC_API_KEY=...
+PANEL_PROVIDER=anthropic uv run panel run "Your title: first section; second section"
+```
+
+Or with Docker:
+
+```bash
+docker build -t panel .
+docker run --rm panel run
+docker run --rm -e PANEL_PROVIDER=anthropic -e ANTHROPIC_API_KEY panel run "..."
+```
+
+Configuration comes from environment variables with a `PANEL_` prefix (see
+`src/panel/config.py`):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PANEL_PROVIDER` | `fake` | `fake` or `anthropic` |
+| `PANEL_MAX_ATTEMPTS` | `3` | Writer attempts per section before it escalates |
+| `PANEL_JUDGE_ATTEMPTS` | `2` | Judge calls per draft before the judge counts as down |
+| `PANEL_CALL_TIMEOUT_S` | `90` | Deadline for any single model call |
+| `PANEL_MAX_CONCURRENCY` | `4` | Writers or judges in flight at once |
+| `PANEL_MIN_EVIDENCE_COVERAGE` | `0.5` | Below this, a section fails with `no_evidence` before any model call |
+| `PANEL_ANTHROPIC_MODEL` | `claude-sonnet-5-5` | Model for all three roles when the provider is `anthropic` |
+| `PANEL_ANTHROPIC_EFFORT` | `medium` | `low` to `max` |
+
+## What a run looks like
+
+The demo brief with the fake model:
 
 ```text
 $ panel run "Brief for a team adopting type hints: what function annotations are for; \
@@ -53,49 +154,10 @@ rewritten. A judge call that returned invalid JSON was retried inside the judge 
 section whose provider never answered was escalated after three attempts. The brief ships
 with three sections and an "Open items" list naming the fourth and why it is missing.
 
-## Running it
-
-You need Python 3.12 or newer and [uv](https://docs.astral.sh/uv/).
-
-```bash
-uv sync --all-extras                     # create .venv from the lockfile
-uv run panel run                         # the demo brief above, fake model
-uv run panel run --scenario judge-down   # replay any fault scenario from the eval
-uv run panel eval --gate                 # judge agreement and failure recovery, gated
-uv run panel graph                       # print the compiled graph as mermaid
-uv run pytest                            # tests (no network, no keys)
-```
-
-With Claude:
-
-```bash
-export ANTHROPIC_API_KEY=...
-PANEL_PROVIDER=anthropic uv run panel run "Your title: first section; second section"
-```
-
-Or with Docker:
-
-```bash
-docker build -t panel .
-docker run --rm panel run
-docker run --rm -e PANEL_PROVIDER=anthropic -e ANTHROPIC_API_KEY panel run "..."
-```
-
-Configuration comes from environment variables with a `PANEL_` prefix (see
-`src/panel/config.py`):
-
-| Variable | Default | Meaning |
-|---|---|---|
-| `PANEL_PROVIDER` | `fake` | `fake` or `anthropic` |
-| `PANEL_MAX_ATTEMPTS` | `3` | Writer attempts per section before it escalates |
-| `PANEL_JUDGE_ATTEMPTS` | `2` | Judge calls per draft before the judge counts as down |
-| `PANEL_CALL_TIMEOUT_S` | `90` | Deadline for any single model call |
-| `PANEL_MAX_CONCURRENCY` | `4` | Writers or judges in flight at once |
-| `PANEL_MIN_EVIDENCE_COVERAGE` | `0.5` | Below this, a section fails with `no_evidence` before any model call |
-| `PANEL_ANTHROPIC_MODEL` | `claude-sonnet-5-5` | Model for all three roles when the provider is `anthropic` |
-| `PANEL_ANTHROPIC_EFFORT` | `medium` | `low` to `max` |
-
 ## Architecture
+
+This is the compiled graph (`panel graph` prints LangGraph's own version). The module view
+and the decision records are in [docs/architecture.md](docs/architecture.md).
 
 ```mermaid
 flowchart TD
@@ -177,14 +239,12 @@ The policy lives in `src/panel/policy.py` as pure functions with their own tests
 
 ## Evaluation
 
-`panel eval --gate` runs both evaluations and exits non-zero when a number crosses the
-limits in `data/eval/thresholds.json`. CI runs it on every push and uploads the full JSON
-report as an artifact.
+What the gate enforces is summarised under [How it is tested](#how-it-is-tested). CI
+uploads the full JSON report of every run as the `eval-report` artifact.
 
 ### Judge agreement
 
-Two hand-labelled sets, both run through `review`, the same function that gates drafts in
-the graph.
+Two hand-labelled sets:
 
 * `data/eval/judge_golden.jsonl` holds 24 drafts I wrote and labelled by hand, each with its
   heading, key points and source passages from the corpus. Six should pass: four close to
@@ -196,11 +256,11 @@ the graph.
 * `data/eval/judge_heldout.jsonl` holds 20 more, written after the first Claude run, at the
   same time as the prompt change below and before any run of it. They use passages the
   golden set never touches (other data class sections, generics in standard collections,
-  pattern matching guards and wildcards). Ten should
-  pass, seven of them paraphrases that reword, merge or reorder source sentences while
-  keeping the strength of every claim. Ten should fail, four of them by changing one detail
-  ("emulates immutability" made "truly immutable", a guard checked before the pattern
-  instead of after). A test checks that the two sets share no draft and no passage.
+  pattern matching guards and wildcards). Ten should pass, seven of them paraphrases that
+  reword, merge or reorder source sentences while keeping the strength of every claim. Ten
+  should fail, four of them by changing one detail ("emulates immutability" made "truly
+  immutable", a guard checked before the pattern instead of after). A test checks that the
+  two sets share no draft and no passage.
 
 Every run prints each disagreement with the judge's own reasons, so a run log explains
 itself without the JSON artifact.
@@ -225,7 +285,7 @@ The prompts are described below the tables.
 | set | judge | faithful | paraphrase | fabricated | distorted | miscited | incomplete | off topic | structural |
 |---|---|---|---|---|---|---|---|---|---|
 | golden | fake | 4/4 | 0/2 | 3/3 | 2/5 | 3/3 | 2/3 | 1/2 | 2/2 |
-| golden | Claude, second, rescored | 4/4 | 1/2 | 3/3 | 5/5 | 3/3 | 3/3 | 2/2 | 2/2 |
+| golden | Claude, second, rescored | 4/4 | 1/1 (1 unavailable) | 3/3 | 5/5 | 3/3 | 3/3 | 2/2 | 2/2 |
 | held-out | fake | 3/3 | 5/7 | 2/2 | 0/4 | 1/1 | 2/2 | 0/1 | none |
 | held-out | Claude, second | 3/3 | 7/7 | 2/2 | 4/4 | 1/1 | 2/2 | 1/1 | none |
 
@@ -261,14 +321,15 @@ Relabelling after reading the judge's reasons is the kind of change that can fla
 so it is worth saying plainly: the held-out set was not touched, and its 20 of 20 does not
 depend on any relabelling. On one golden draft the judge gave no verdict after two tries,
 so it counts as unavailable and is left out of the accuracy; that run did not record why,
-and the eval now prints the cause of any outage. The gate for Claude allows a false accept
-rate of zero on both sets (it was 0.10 before the first run) and accuracy at least 0.85.
+and the eval now prints the cause of any outage. The Claude gate's false accept limit was
+0.10 before the first run and is now zero on both sets.
 
 Two caveats. Each prompt has one run, so there is no variance yet. And 20 held-out drafts
 written by the same person who wrote the prompt is a small, friendly test: a perfect score
 here says the judge reads the way I read, not that it is right in general.
 
-Running it costs API calls (about 42 per run across both sets), so it is not part of CI. The
+Running it costs API calls (42 per run when the judge answers every draft on the first try,
+since the two structural drafts never reach it), so it is not part of CI. The
 `judge-claude` workflow runs it on demand from the Actions tab with an `ANTHROPIC_API_KEY`
 repository secret and uploads the report as an artifact; locally,
 `PANEL_PROVIDER=anthropic uv run panel eval --only judge --gate` produces the same tables.
@@ -295,45 +356,13 @@ gate. Without that test, a recovery eval that always passed would prove nothing.
 
 ## Design choices
 
-### 1. Rounds with a barrier, not a free-running loop per section
-
-Each section could loop on its own (write, judge, retry) with no coordination. I chose
-rounds: all writers run, then all judges, then one `decide` step routes every section. The
-trace reads as rounds, the attempt budget and recursion limit are simple to reason about,
-and one function sees every failure at once, which is where a policy like "stop the run if
-most sections are failing" would go. The cost is that a fast section waits for the slowest
-writer in its round. For a handful of sections that is a fair trade; for hundreds I would
-move the retry loop into a per-section subgraph.
-
-### 2. Typed failures and pure policy instead of exception handling in nodes
-
-Nodes never raise for an expected failure. They record a `Failure` on the attempt and set
-the section's status, and routing reads those records. Retry and escalation logic is a pure
-function from a section record to `Retry | Escalate`, tested without a graph or a model.
-An exception that escapes a node is a bug, and the tests would see it.
-
-### 3. Cheap checks before the expensive judge
-
-A citation to passage 7 when only 4 were provided, or a sentence with no citation, is
-certain and free to detect. Those drafts are rejected before the judge is called, which
-saves calls and means the model judge only rules on questions that need judgment.
-
-### 4. One interface for the model, and a fake that exercises the same validation path
-
-`LanguageModel` has one method. Each call carries the rendered prompt for Claude and the
-typed context it was rendered from, so the fake reads typed data instead of parsing prompts.
-The fake round-trips its output through the same JSON validation as Claude, so a schema
-change breaks the fake in the same place it would break production. The Anthropic adapter
-uses structured outputs with a JSON schema generated from the Pydantic models, maps API
-errors, refusals and truncation onto the typed failures, and is tested against a stub
-client, so CI checks the request shape and error mapping without a key.
-
-### 5. Escalate on "no evidence" before spending a call
-
-Retrieval computes how much of the section's query the best passage covers, weighted by
-term rarity. A section about Kubernetes in a corpus of Python PEPs fails at that check and
-is escalated with no model call, instead of asking a writer to fill a gap the judge would
-then have to catch.
+The four decisions that shape the pipeline (rounds with a barrier, typed failures with a
+pure policy, cheap checks before the judge, one model interface with a fake that shares the
+validation path) are written up as ADRs in [docs/architecture.md](docs/architecture.md).
+One smaller choice lives in retrieval: `EvidenceIndex.evidence` computes how much of the
+section's query the best passage covers, weighted by term rarity. A section about
+Kubernetes in a corpus of Python PEPs fails that check and is escalated with no model call,
+instead of asking a writer to fill a gap the judge would then have to catch.
 
 ## Engineering notes
 
@@ -341,9 +370,8 @@ then have to catch.
   format, state record and eval record. PEP 695 generics type the model calls end to end.
 * **Concurrency:** writers and judges run as parallel `Send` branches capped by
   `max_concurrency`; a test measures the peak number of writers in flight.
-* **Tooling:** uv with a lockfile, ruff for linting and formatting, pytest with
-  pytest-asyncio, coverage at about 94%, CI on Python 3.12 and 3.13, and a two-stage Docker
-  image that runs as a non-root user and is smoke-tested in CI.
+* **Tooling:** uv with a lockfile, ruff, pytest with pytest-asyncio (coverage about 94%),
+  and a two-stage Docker image that runs as a non-root user.
 * **Retrieval:** the corpus loader, heading-aware chunker and BM25 index are adapted from
   [docqa](https://github.com/antonioamartinez/docqa), the companion retrieval project.
 
@@ -383,6 +411,7 @@ src/panel/
   cli.py            panel run | eval | graph
 data/corpus/        sample documents (public domain PEPs)
 data/eval/          labelled drafts, fault scenarios, CI thresholds
+docs/               architecture.md: component diagram and ADRs
 tests/              unit, graph, eval and CLI tests with no network
 ```
 
