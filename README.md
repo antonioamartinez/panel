@@ -52,7 +52,8 @@ across 16 scenarios. The gate requires every scenario to reach its expected outc
 zero unsafe accepts (a fabricated claim, or a citation to a passage the writer never got,
 reaching the brief), zero attempt-bound violations and zero spurious escalations. A negative-control test swaps in a judge that
 approves everything and asserts that the gate then fails, which shows the eval catches the
-failure it exists for.
+failure it exists for. Its mirror swaps in a judge that rejects everything and asserts that
+no section ships, so a path around the judge would fail CI.
 
 The judge-agreement eval runs `review`, the same function that gates drafts inside the
 graph, over 44 hand-labelled drafts in two sets: 24 golden and 20 held out. In CI it uses
@@ -354,7 +355,11 @@ judge are the real code.
 allows zero. A perfect score on a deterministic suite is a regression baseline, not a
 quality claim, so the suite has a negative control: a test replaces the judge with one that
 approves everything and asserts that the eval then reports unsafe accepts and fails the
-gate. Without that test, a recovery eval that always passed would prove nothing.
+gate. Without that test, a recovery eval that always passed would prove nothing. The mirror
+control replaces the judge model with one that rejects every draft and asserts that every
+section escalates to Open items, with no faults and under each recovery scenario's faults.
+The only section allowed through is one the judge never answered on because it was down,
+which ships marked unverified by design.
 
 ## Design choices
 
