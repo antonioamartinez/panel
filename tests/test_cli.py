@@ -53,3 +53,30 @@ def test_graph_prints_mermaid(capsys: pytest.CaptureFixture[str]) -> None:
     out = capsys.readouterr().out
     assert "plan -.-> write" in out
     assert "decide -.-> write" in out
+
+
+def test_checkpointed_run_rounds_and_resume(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = str(tmp_path / "runs.sqlite")
+    assert main(["run", "--scenario", "mixed", "--run-id", "demo", "--db", db]) == 0
+    capsys.readouterr()
+
+    assert main(["rounds", "demo", "--db", db]) == 0
+    out = capsys.readouterr().out
+    assert "round 1" in out
+    assert "round 3" in out
+    assert "escalated: dataclasses-use-annotations" in out
+    assert out.rstrip().endswith("run partial in 3 round(s)")
+
+    assert main(["rounds", "demo", "--db", db, "--json"]) == 0
+    view = json.loads(capsys.readouterr().out)
+    assert [r["round"] for r in view["rounds"]] == [1, 2, 3]
+
+    assert main(["resume", "demo", "--db", db]) == 0
+    assert "run partial in 3 round(s)" in capsys.readouterr().out
+
+    assert main(["run", "--run-id", "demo", "--db", db]) == 2
+    assert "already exists" in capsys.readouterr().out
+    assert main(["resume", "nope", "--db", db]) == 2
+    assert main(["rounds", "nope", "--db", db]) == 2

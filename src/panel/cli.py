@@ -13,9 +13,10 @@ from typing import Any
 from panel.config import DEMO_TASK, Settings
 from panel.eval.judge import JudgeReport, evaluate_judge
 from panel.eval.recovery import RecoveryReport, evaluate_recovery, load_scenarios
-from panel.graph import Pipeline
+from panel.graph import Pipeline, RunExistsError, RunNotFoundError
 from panel.llm import FakeModel, FaultInjector, build_model
 from panel.models import RunReport
+from panel.persist import RunView, open_checkpointer
 from panel.retrieval import EvidenceIndex
 
 EVAL_DIR = Path("data/eval")
@@ -65,13 +66,85 @@ async def _run(args: argparse.Namespace) -> int:
         model = FaultInjector(model, scenario.faults)
         task = args.task or scenario.task
         settings = settings.model_copy(update={"call_timeout_s": 0.5})
-    report = await Pipeline(model, index, settings).run(task)
-    if args.json:
+    if args.run_id:
+        async with open_checkpointer(_db(args, settings)) as saver:
+            try:
+                report = await Pipeline(model, index, settings, saver).run(task, args.run_id)
+            except RunExistsError:
+                print(f"run {args.run_id!r} already exists; use `panel resume` or a new id")
+                return 2
+    else:
+        report = await Pipeline(model, index, settings).run(task)
+    return _print_report(report, as_json=args.json)
+
+
+def _db(args: argparse.Namespace, settings: Settings) -> Path:
+    return Path(args.db) if args.db else settings.checkpoint_db
+
+
+def _print_report(report: RunReport, *, as_json: bool) -> int:
+    if as_json:
         print(report.model_dump_json(indent=2))
     else:
         print(report.markdown or "(no brief)")
         print(_trace(report))
     return 0 if report.status != "failed" else 1
+
+
+async def _resume(args: argparse.Namespace) -> int:
+    settings = _settings(args)
+    index = EvidenceIndex.from_directory(settings.corpus_dir)
+    async with open_checkpointer(_db(args, settings)) as saver:
+        pipeline = Pipeline(build_model(settings), index, settings, saver)
+        try:
+            report, _ = await pipeline.resume(args.run_id)
+        except RunNotFoundError:
+            print(f"no saved run {args.run_id!r} in {_db(args, settings)}")
+            return 2
+    return _print_report(report, as_json=args.json)
+
+
+def _rounds_text(view: RunView) -> str:
+    lines = []
+    for r in view.rounds:
+        lines.append(f"round {r.round}")
+        rows = [("section", "status", "attempts", "last failure")]
+        rows += [
+            (s.id, s.status.value, str(s.attempts), s.last_failure.value if s.last_failure else "-")
+            for s in r.sections
+        ]
+        widths = [max(len(row[i]) for row in rows) for i in range(4)]
+        lines += [
+            "  " + "  ".join(c.ljust(w) for c, w in zip(row, widths, strict=True)).rstrip()
+            for row in rows
+        ]
+        if r.retried:
+            lines.append(f"  retrying: {', '.join(r.retried)}")
+        if r.escalated:
+            lines.append(f"  escalated: {', '.join(r.escalated)}")
+        lines.append("")
+    if view.finished and view.report is not None:
+        lines.append(f"run {view.report.status.value} in {view.report.rounds} round(s)")
+    elif view.finished:
+        lines.append("run finished")
+    else:
+        lines.append(f"run unfinished; resume would run: {', '.join(view.next)}")
+    return "\n".join(lines)
+
+
+async def _rounds(args: argparse.Namespace) -> int:
+    settings = _settings(args)
+    index = EvidenceIndex.from_directory(settings.corpus_dir)
+    async with open_checkpointer(_db(args, settings)) as saver:
+        # Inspection reads checkpoints only; the model is never called.
+        pipeline = Pipeline(FakeModel(), index, settings, saver)
+        try:
+            view = await pipeline.inspect(args.run_id)
+        except RunNotFoundError:
+            print(f"no saved run {args.run_id!r} in {_db(args, settings)}")
+            return 2
+    print(view.model_dump_json(indent=2) if args.json else _rounds_text(view))
+    return 0
 
 
 def _check(name: str, value: float, limit: float, *, at_most: bool) -> str | None:
@@ -207,6 +280,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     run.add_argument("--provider", choices=["fake", "anthropic"])
     run.add_argument("--scenario", help="inject the faults of a recovery scenario")
     run.add_argument("--json", action="store_true", help="print the run report as JSON")
+    run.add_argument("--run-id", help="checkpoint the run under this id so it can be resumed")
+    run.add_argument("--db", help="checkpoint file (default: PANEL_CHECKPOINT_DB)")
+
+    resume = sub.add_parser("resume", help="continue a checkpointed run from its last step")
+    resume.add_argument("run_id")
+    resume.add_argument("--provider", choices=["fake", "anthropic"])
+    resume.add_argument("--db", help="checkpoint file (default: PANEL_CHECKPOINT_DB)")
+    resume.add_argument("--json", action="store_true", help="print the run report as JSON")
+
+    rounds = sub.add_parser("rounds", help="show a checkpointed run round by round")
+    rounds.add_argument("run_id")
+    rounds.add_argument("--db", help="checkpoint file (default: PANEL_CHECKPOINT_DB)")
+    rounds.add_argument("--json", action="store_true", help="print the rounds as JSON")
 
     ev = sub.add_parser("eval", help="judge agreement and failure recovery")
     ev.add_argument("--provider", choices=["fake", "anthropic"], help="model for the judge eval")
@@ -219,6 +305,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "run":
         return asyncio.run(_run(args))
+    if args.command == "resume":
+        return asyncio.run(_resume(args))
+    if args.command == "rounds":
+        return asyncio.run(_rounds(args))
     if args.command == "eval":
         return _eval(args)
     return _graph(args)
