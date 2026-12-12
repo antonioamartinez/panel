@@ -8,6 +8,8 @@ license = "MIT"
 authors = [{ name = "Antonio Martinez" }]
 dependencies = [
     "langgraph>=1.2",
+    "langgraph-checkpoint-sqlite>=3.2",
+    "aiosqlite>=0.22",
     "pydantic>=2.8",
     "pydantic-settings>=2.4",
 ]

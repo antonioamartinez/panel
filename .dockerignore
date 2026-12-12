@@ -9,3 +9,4 @@
 tests
 eval-report.json
 .env
+panel-runs.sqlite*

@@ -13,9 +13,12 @@ hit it, and the routing reads those records. An exception escaping a node is a b
 from __future__ import annotations
 
 import asyncio
+import itertools
 import operator
 from typing import Annotated, Any, Literal, TypedDict
 
+from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Send
@@ -47,6 +50,7 @@ from panel.models import (
     Usage,
     Verdict,
 )
+from panel.persist import RoundView, RunView, SectionView
 from panel.policy import Escalate, next_action
 from panel.prompts import (
     JUDGE_SYSTEM,
@@ -94,32 +98,124 @@ class RunState(TypedDict, total=False):
 Update = dict[str, Any]
 
 
+class RunNotFoundError(LookupError):
+    """No checkpoint exists for the run id."""
+
+
+class RunExistsError(ValueError):
+    """The run id already has checkpoints; resume it or pick another id."""
+
+
+class ModelMismatchError(ValueError):
+    """A resume would finish the run with a different model than the one that started it."""
+
+
 class Pipeline:
-    def __init__(self, model: LanguageModel, index: EvidenceIndex, settings: Settings) -> None:
+    def __init__(
+        self,
+        model: LanguageModel,
+        index: EvidenceIndex,
+        settings: Settings,
+        checkpointer: BaseCheckpointSaver[str] | None = None,
+    ) -> None:
         self.model = model
         self.index = index
         self.settings = settings
+        self.checkpointer = checkpointer
         self.graph = self._build()
 
     # ---- public ---------------------------------------------------------------------
 
-    async def run(self, task: str) -> RunReport:
-        report, _ = await self.run_with_records(task)
+    async def run(self, task: str, run_id: str | None = None) -> RunReport:
+        report, _ = await self.run_with_records(task, run_id)
         return report
 
-    async def run_with_records(self, task: str) -> tuple[RunReport, list[SectionRecord]]:
-        """Run the graph; also return the full per-section records (drafts, evidence, verdicts)."""
-        s = self.settings
-        # plan and assemble, plus four supersteps per round (write, collect, judge, decide).
-        limit = 4 * s.max_attempts + 6
+    async def run_with_records(
+        self, task: str, run_id: str | None = None
+    ) -> tuple[RunReport, list[SectionRecord]]:
+        """Run the graph; also return the full per-section records (drafts, evidence, verdicts).
+
+        With a checkpointer, `run_id` names the run so it can be resumed and inspected later.
+        """
+        if (run_id is None) != (self.checkpointer is None):
+            raise ValueError("pass a run_id exactly when the pipeline has a checkpointer")
+        config = self._config(run_id)
+        # A second run on the same id would append to the first run's history and mix their
+        # rounds, so an existing id is refused.
+        if run_id is not None and (await self.graph.aget_state(config)).values:
+            raise RunExistsError(run_id)
+        if run_id is not None:
+            config["metadata"] = {"panel_model": self._model_label()}
         state = await self.graph.ainvoke(
-            {"task": task, "round": 0},
-            config={"recursion_limit": limit, "max_concurrency": s.max_concurrency},
+            {"task": task, "round": 0}, config=config, durability=self._durability()
         )
-        report = state["report"]
-        assert isinstance(report, RunReport)
-        records = [state["sections"][sid] for sid in state.get("order", [])]
-        return report, records
+        return self._result(state)
+
+    async def resume(self, run_id: str) -> tuple[RunReport, list[SectionRecord]]:
+        """Continue a checkpointed run from its last saved superstep.
+
+        Branches that finished in an interrupted superstep were saved as pending writes, so
+        only the work that was lost runs again. A run that already finished returns its
+        report without calling a model.
+        """
+        config = self._config(run_id)
+        snapshot = await self.graph.aget_state(config)
+        if not snapshot.values:
+            raise RunNotFoundError(run_id)
+        started_with = snapshot.metadata.get("panel_model") if snapshot.metadata else None
+        if snapshot.next and started_with != self._model_label():
+            # The default provider is the fake, so resuming a Claude run without saying so
+            # would quietly finish it with fake drafts and verdicts.
+            raise ModelMismatchError(
+                f"run {run_id!r} started with {started_with}; "
+                f"this resume would use {self._model_label()}"
+            )
+        if snapshot.next:
+            config["metadata"] = {"panel_model": self._model_label()}
+            state = await self.graph.ainvoke(None, config=config, durability=self._durability())
+        else:
+            state = snapshot.values
+        return self._result(state)
+
+    async def inspect(self, run_id: str) -> RunView:
+        """The run as `decide` left it at the end of each round, plus where it stands now."""
+        config = self._config(run_id)
+        history = [s async for s in self.graph.aget_state_history(config)]
+        if not history:
+            raise RunNotFoundError(run_id)
+        history.reverse()  # LangGraph lists the newest checkpoint first
+        rounds = []
+        for before, after in itertools.pairwise(history):
+            if before.next != ("decide",):
+                continue
+            records = [after.values["sections"][sid] for sid in after.values["order"]]
+            retried = [job["record"].subtask.id for job in after.values.get("retries", [])]
+            rounds.append(
+                RoundView(
+                    round=before.values["round"],
+                    sections=[_section_view(r) for r in records],
+                    retried=retried,
+                    escalated=[
+                        r.subtask.id
+                        for r in records
+                        if r.status is SectionStatus.ESCALATED
+                        and before.values["sections"][r.subtask.id].status
+                        is not SectionStatus.ESCALATED
+                    ],
+                    next=sorted(set(after.next)),
+                )
+            )
+        latest = history[-1]
+        report = latest.values.get("report")
+        if report is not None and not isinstance(report, RunReport):
+            raise TypeError(f"run {run_id!r} stored a {type(report).__name__}, not a RunReport")
+        return RunView(
+            run_id=run_id,
+            finished=not latest.next,
+            next=sorted(set(latest.next)),
+            rounds=rounds,
+            report=report,
+        )
 
     # ---- graph ----------------------------------------------------------------------
 
@@ -139,7 +235,7 @@ class Pipeline:
         g.add_edge("judge", "decide")
         g.add_conditional_edges("decide", self.after_decide, ["write", "assemble"])
         g.add_edge("assemble", END)
-        return g.compile()
+        return g.compile(checkpointer=self.checkpointer)
 
     # ---- nodes ----------------------------------------------------------------------
 
@@ -322,6 +418,38 @@ class Pipeline:
 
     # ---- helpers --------------------------------------------------------------------
 
+    def _config(self, run_id: str | None) -> RunnableConfig:
+        s = self.settings
+        # plan and assemble, plus four supersteps per round (write, collect, judge, decide).
+        # LangGraph counts the limit per invocation, so a resumed run gets a fresh limit. It
+        # still ends, because each section's attempts are kept in the checkpointed state and
+        # `decide` escalates once they reach `max_attempts`.
+        config: RunnableConfig = {
+            "recursion_limit": 4 * s.max_attempts + 6,
+            "max_concurrency": s.max_concurrency,
+        }
+        if run_id is not None:
+            if self.checkpointer is None:
+                raise ValueError("a run id needs a pipeline built with a checkpointer")
+            config["configurable"] = {"thread_id": run_id}
+        return config
+
+    def _model_label(self) -> str:
+        s = self.settings
+        return f"anthropic:{s.anthropic_model}" if s.provider == "anthropic" else s.provider
+
+    def _durability(self) -> Literal["sync"] | None:
+        # LangGraph's default writes checkpoints in the background while the next step runs,
+        # so a process killed mid-run can lose the latest one. "sync" waits for each write.
+        return "sync" if self.checkpointer is not None else None
+
+    @staticmethod
+    def _result(state: dict[str, Any]) -> tuple[RunReport, list[SectionRecord]]:
+        report = state["report"]
+        assert isinstance(report, RunReport)
+        records = [state["sections"][sid] for sid in state.get("order", [])]
+        return report, records
+
     @staticmethod
     def _record(record: SectionRecord, attempt: Attempt, status: SectionStatus) -> Update:
         updated = record.model_copy(
@@ -405,6 +533,18 @@ async def review(
         if not r.passed
     ]
     return Verdict(passed=not issues, issues=issues, feedback=result.feedback), usage
+
+
+def _section_view(record: SectionRecord) -> SectionView:
+    last = record.last
+    failure = last.failure if last else None
+    return SectionView(
+        id=record.subtask.id,
+        status=record.status,
+        attempts=len(record.attempts),
+        last_failure=failure.kind if failure else None,
+        detail=record.escalation or (failure.detail if failure else None),
+    )
 
 
 def _feedback(issues: list[Issue]) -> str:

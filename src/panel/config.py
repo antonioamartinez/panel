@@ -18,6 +18,8 @@ class Settings(BaseSettings):
 
     provider: ProviderKind = "fake"
     corpus_dir: Path = Path("data/corpus")
+    # SQLite file for checkpointed runs (`panel run --run-id`, `panel resume`, `panel rounds`).
+    checkpoint_db: Path = Path("panel-runs.sqlite")
 
     max_subtasks: int = Field(default=5, ge=1, le=8)
     plan_attempts: int = Field(default=2, ge=1)

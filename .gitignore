@@ -11,3 +11,4 @@ build/
 *.egg-info/
 eval-report.json
 .env
+panel-runs.sqlite*

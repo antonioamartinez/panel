@@ -81,6 +81,9 @@ uv run panel run                         # the demo brief below, fake model
 uv run panel run --scenario judge-down   # replay any fault scenario from the eval
 uv run panel eval --gate                 # judge agreement and failure recovery, gated
 uv run panel graph                       # print the compiled graph as mermaid
+uv run panel run --run-id demo           # checkpoint the run to SQLite under the id "demo"
+uv run panel rounds demo                 # what each round did, from the checkpoints
+uv run panel resume demo                 # continue a run that stopped partway
 uv run pytest                            # tests (no network, no keys)
 ```
 
@@ -112,6 +115,7 @@ Configuration comes from environment variables with a `PANEL_` prefix (see
 | `PANEL_MIN_EVIDENCE_COVERAGE` | `0.5` | Below this, a section fails with `no_evidence` before any model call |
 | `PANEL_ANTHROPIC_MODEL` | `claude-sonnet-5-5` | Model for all three roles when the provider is `anthropic` |
 | `PANEL_ANTHROPIC_EFFORT` | `medium` | `low` to `max` |
+| `PANEL_CHECKPOINT_DB` | `panel-runs.sqlite` | SQLite file for runs started with `--run-id` (`--db` overrides it) |
 
 ## What a run looks like
 
@@ -207,6 +211,76 @@ State is a `TypedDict` whose `sections` field merges per-section updates with a 
 so parallel branches never overwrite each other. Every section keeps a record of all its
 attempts: the feedback it was given, the evidence, the draft, the failure and the verdict.
 `panel run --json` prints the run report.
+
+## Checkpoints and resume
+
+`panel run --run-id ID` compiles the graph with LangGraph's SQLite checkpointer
+(`langgraph-checkpoint-sqlite`), which saves the state after every superstep. It runs with
+LangGraph's `durability="sync"`, so each checkpoint is on disk before the next step starts;
+the default writes them in the background, where a killed process can lose the latest one.
+Without `--run-id` nothing is written and a run behaves as before.
+
+If the process dies partway, `panel resume ID` continues from the last checkpoint. LangGraph
+also saves the result of each parallel branch that finished inside the interrupted step, so
+only the lost work runs again. Three tests check this. One starts a run in a subprocess,
+lets three of the four judge calls answer while the fourth hangs, kills the process with
+SIGKILL, and checks that resume makes exactly one model call (that judge). One raises an
+unexpected error in the same place and checks that the resumed brief is identical to an
+uninterrupted run. One raises it during a retry in round 2 and checks that the section still
+ends with two attempts, not a fresh budget. Resuming a run that already finished returns its
+report and calls no model.
+
+Each checkpoint records which model started the run (`fake`, or `anthropic:` and the model
+name), and resume refuses to continue with a different one. Without that check, a Claude run
+resumed without `--provider anthropic` would be finished by the fake model and reported like
+any other run. Other settings are read fresh, so a changed `PANEL_MAX_ATTEMPTS` applies to
+the rest of the run, and a run started with `--scenario` resumes without the injected faults. Reusing an existing id with `panel run`
+is refused, because the second run would mix its rounds into the first run's history.
+
+`panel rounds ID` reads the checkpoint history and prints every section as `decide` left it
+at the end of each round: status, attempts, the latest failure, which sections are being
+retried and which were escalated. For an unfinished run it also says which nodes a resume
+would run. `--json` prints the same view. It reads checkpoints only and never calls a model.
+For the `mixed` scenario:
+
+```text
+$ panel run --scenario mixed --run-id demo > /dev/null
+$ panel rounds demo
+round 1
+  section                             status    attempts  last failure
+  function-annotations                failed    1         timeout
+  variable-annotations-work           failed    1         rejected
+  generic-types-standard-collections  accepted  1         -
+  dataclasses-use-annotations         failed    1         provider_error
+  retrying: function-annotations, variable-annotations-work, dataclasses-use-annotations
+
+round 2
+  section                             status    attempts  last failure
+  function-annotations                accepted  2         -
+  variable-annotations-work           accepted  2         -
+  generic-types-standard-collections  accepted  1         -
+  dataclasses-use-annotations         failed    2         provider_error
+  retrying: dataclasses-use-annotations
+
+round 3
+  section                             status     attempts  last failure
+  function-annotations                accepted   2         -
+  variable-annotations-work           accepted   2         -
+  generic-types-standard-collections  accepted   1         -
+  dataclasses-use-annotations         escalated  3         provider_error
+  escalated: dataclasses-use-annotations
+
+run partial in 3 round(s)
+```
+
+Checkpoints hold panel's own Pydantic records, so the serializer gets an explicit allowlist
+of those types (`src/panel/persist.py`). Without one, LangGraph will load any class named in
+the database and logs that it will stop doing so in a future version. With a list that
+misses a type, a record silently comes back as a plain dict. A test round-trips a run with a
+planner failure, a timeout, a rejection and an escalation through a new connection, checks
+that every record comes back equal to the one that was saved, and fails if LangGraph logs a
+warning. The allowlist limits which classes a checkpoint can name; it is still not a reason
+to load a database you did not write.
 
 ## Failure handling
 
@@ -397,8 +471,11 @@ instead of asking a writer to fill a gap the judge would then have to catch.
   second draft is better than its first.
 * **The fake writer quotes, it does not write.** Its briefs are correct but choppy. It exists
   so the pipeline and its tests run offline, not as a baseline.
-* **No persistence.** A run lives in memory. A LangGraph checkpointer would let a long run
-  resume after a crash and would make each round inspectable after the fact.
+* **Checkpoints are local.** Runs with `--run-id` go to one SQLite file, which suits a single
+  machine. Several workers sharing runs would need a server-backed checkpointer such as
+  LangGraph's Postgres saver, which this project does not include. The Docker image runs as
+  a non-root user who cannot write to its working directory, so checkpointing there needs
+  `--db` or `PANEL_CHECKPOINT_DB` pointed at a writable path such as a mounted volume.
 * **A timeout does not cancel the provider's work.** The client stops waiting at the
   deadline, but a request the API already accepted may still be billed.
 
@@ -406,16 +483,17 @@ instead of asking a writer to fill a gap the judge would then have to catch.
 
 ```text
 src/panel/
-  graph.py          the LangGraph pipeline, call_model and review
+  graph.py          the LangGraph pipeline, call_model, review, resume and inspect
   policy.py         retry or escalate, and the feedback for each failure kind
   checks.py         deterministic draft checks (and the fake judge's heuristics)
   brief.py          final markdown, citation renumbering, run status
+  persist.py        SQLite checkpointer, serializer allowlist, per-round view models
   models.py         wire models, failures, per-section state, run report
   prompts.py        system prompts and typed prompt contexts
   llm/              provider interface, Anthropic adapter, fake model, fault injector
   retrieval/        corpus loading, chunking, BM25, evidence coverage
   eval/             judge agreement and failure recovery
-  cli.py            panel run | eval | graph
+  cli.py            panel run | resume | rounds | eval | graph
 data/corpus/        sample documents (public domain PEPs)
 data/eval/          labelled drafts, fault scenarios, CI thresholds
 docs/               architecture.md: component diagram and ADRs
