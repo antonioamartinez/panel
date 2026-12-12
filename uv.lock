@@ -1108,10 +1108,10 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "aiosqlite", specifier = ">=0.20" },
+    { name = "aiosqlite", specifier = ">=0.22" },
     { name = "anthropic", marker = "extra == 'anthropic'", specifier = ">=2.10" },
     { name = "langgraph", specifier = ">=1.2" },
-    { name = "langgraph-checkpoint-sqlite", specifier = ">=3.0" },
+    { name = "langgraph-checkpoint-sqlite", specifier = ">=3.2" },
     { name = "pydantic", specifier = ">=2.8" },
     { name = "pydantic-settings", specifier = ">=2.4" },
 ]

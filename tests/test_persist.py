@@ -8,19 +8,20 @@ import time
 from pathlib import Path
 
 import pytest
+from langgraph.checkpoint.memory import InMemorySaver
 
 from panel.cli import _rounds_text
 from panel.config import DEMO_TASK, Settings
+from panel.eval.recovery import load_scenarios
 from panel.graph import ModelMismatchError, Pipeline, RunExistsError, RunNotFoundError
 from panel.llm import FakeModel, Fault, FaultInjector, FaultKind, ModelCall, ModelReply
 from panel.models import (
     Attempt,
-    DraftOutput,
     FailureKind,
+    Issue,
     RunStatus,
     SectionRecord,
     SectionStatus,
-    Verdict,
 )
 from panel.persist import open_checkpointer
 from panel.retrieval import EvidenceIndex
@@ -50,26 +51,44 @@ LAST = "dataclasses-use-annotations"
 async def test_checkpoints_round_trip_with_panel_types(
     tmp_path: Path, index: EvidenceIndex, settings: Settings, caplog: pytest.LogCaptureFixture
 ) -> None:
+    # The mixed scenario puts a timeout, a rejection with issues, a malformed judge reply and an
+    # escalation into the state, and a malformed first plan adds a planner failure, so every
+    # kind of record the graph stores is saved and loaded.
+    mixed = {s.id: s for s in load_scenarios(ROOT / "data" / "eval" / "recovery.jsonl")}["mixed"]
+    bad_plan = Fault(role="planner", key="plan", calls=[1], kind=FaultKind.MALFORMED)
     db = tmp_path / "runs.sqlite"
     async with open_checkpointer(db) as saver:
-        await Pipeline(FakeModel(), index, settings, saver).run(DEMO_TASK, "r1")
+        model = FaultInjector(FakeModel(), [*mixed.faults, bad_plan])
+        before, records_before = await Pipeline(model, index, settings, saver).run_with_records(
+            mixed.task, "r1"
+        )
     caplog.set_level(logging.WARNING)
     async with open_checkpointer(db) as saver:  # a new connection, as after a restart
         pipeline = Pipeline(FakeModel(), index, settings, saver)
-        report, records = await pipeline.resume("r1")
+        after, records_after = await pipeline.resume("r1")
         view = await pipeline.inspect("r1")
-    # A type missing from the allowlist would come back as a dict, and LangGraph's serializer
-    # logs a warning for any type it loads without being told to.
-    assert report.status is RunStatus.COMPLETE
+    # A type missing from the allowlist comes back as a dict, which never equals the model
+    # it replaced, and LangGraph logs a warning for any type it loads unasked.
+    assert before.status is RunStatus.PARTIAL
+    assert before.plan_failures == [FailureKind.MALFORMED_OUTPUT]
+    assert after == before
+    assert records_after == records_before
     assert view.finished
     assert [r for r in caplog.records if r.name.startswith("langgraph")] == []
-    for record in records:
+    for record in records_after:
         assert isinstance(record, SectionRecord)
         attempt = record.attempts[0]
         assert isinstance(attempt, Attempt)
-        assert isinstance(attempt.draft, DraftOutput)
-        assert isinstance(attempt.verdict, Verdict)
         assert all(isinstance(c, Chunk) for c in attempt.evidence)
+    issues = [i for r in records_after for a in r.attempts if a.verdict for i in a.verdict.issues]
+    assert issues
+    assert all(isinstance(i, Issue) for i in issues)
+
+
+def test_durable_writes_only_with_a_checkpointer(index: EvidenceIndex, settings: Settings) -> None:
+    # LangGraph's default writes checkpoints in the background; a kill can lose the latest.
+    assert Pipeline(FakeModel(), index, settings)._durability() is None
+    assert Pipeline(FakeModel(), index, settings, InMemorySaver())._durability() == "sync"
 
 
 async def test_resume_after_a_crash_reruns_only_the_lost_work(
@@ -201,7 +220,8 @@ async def test_resume_after_the_process_is_killed(
             assert time.monotonic() < deadline, "the judge call never hung"
             await asyncio.sleep(0.05)
     finally:
-        proc.send_signal(signal.SIGKILL)  # no cleanup, no exception unwinding
+        if proc.returncode is None:
+            proc.send_signal(signal.SIGKILL)  # no cleanup, no exception unwinding
         await proc.wait()
 
     async with open_checkpointer(db) as saver:

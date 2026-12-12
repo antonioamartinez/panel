@@ -23,26 +23,18 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from pydantic import BaseModel
 
 from panel import models
-from panel.retrieval import models as retrieval_models
 
+# The types that sit directly in the graph state, plus the enums inside them. Nested models
+# such as Attempt or Verdict are rebuilt and validated by the record that holds them, so they
+# need no entry. A test round-trips a run that stores every one of them.
 CHECKPOINT_TYPES: tuple[type, ...] = (
-    models.Subtask,
-    models.PlanOutput,
-    models.DraftOutput,
-    models.CriterionResult,
-    models.JudgeOutput,
-    models.FailureKind,
-    models.Failure,
-    models.Usage,
-    models.Issue,
-    models.Verdict,
-    models.Attempt,
-    models.SectionStatus,
     models.SectionRecord,
-    models.RunStatus,
-    models.SectionSummary,
+    models.SectionStatus,
+    models.Failure,
+    models.FailureKind,
+    models.Usage,
     models.RunReport,
-    retrieval_models.Chunk,
+    models.RunStatus,
 )
 
 
