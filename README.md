@@ -276,11 +276,11 @@ run partial in 3 round(s)
 Checkpoints hold panel's own Pydantic records, so the serializer gets an explicit allowlist
 of those types (`src/panel/persist.py`). Without one, LangGraph will load any class named in
 the database and logs that it will stop doing so in a future version. With a list that
-misses a type, a record silently comes back as a plain dict. A test round-trips a run with
-a planner failure, a timeout, a rejection and an escalation through a new connection, checks that every record
-comes back equal to the one that was saved, and fails if LangGraph logs a warning. The
-allowlist limits which classes a checkpoint can name; it is still not a reason to load a
-database you did not write.
+misses a type, a record silently comes back as a plain dict. A test round-trips a run with a
+planner failure, a timeout, a rejection and an escalation through a new connection, checks
+that every record comes back equal to the one that was saved, and fails if LangGraph logs a
+warning. The allowlist limits which classes a checkpoint can name; it is still not a reason
+to load a database you did not write.
 
 ## Failure handling
 
