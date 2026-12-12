@@ -13,7 +13,7 @@ from typing import Any
 from panel.config import DEMO_TASK, Settings
 from panel.eval.judge import JudgeReport, evaluate_judge
 from panel.eval.recovery import RecoveryReport, evaluate_recovery, load_scenarios
-from panel.graph import Pipeline, RunExistsError, RunNotFoundError
+from panel.graph import ModelMismatchError, Pipeline, RunExistsError, RunNotFoundError
 from panel.llm import FakeModel, FaultInjector, build_model
 from panel.models import RunReport
 from panel.persist import RunView, open_checkpointer
@@ -93,13 +93,20 @@ def _print_report(report: RunReport, *, as_json: bool) -> int:
 
 async def _resume(args: argparse.Namespace) -> int:
     settings = _settings(args)
+    db = _db(args, settings)
+    if not db.is_file():  # reading must not create an empty database
+        print(f"no saved run {args.run_id!r} in {db}")
+        return 2
     index = EvidenceIndex.from_directory(settings.corpus_dir)
-    async with open_checkpointer(_db(args, settings)) as saver:
+    async with open_checkpointer(db) as saver:
         pipeline = Pipeline(build_model(settings), index, settings, saver)
         try:
             report, _ = await pipeline.resume(args.run_id)
         except RunNotFoundError:
-            print(f"no saved run {args.run_id!r} in {_db(args, settings)}")
+            print(f"no saved run {args.run_id!r} in {db}")
+            return 2
+        except ModelMismatchError as exc:
+            print(f"{exc}; pass the same --provider and PANEL_ANTHROPIC_MODEL as the run")
             return 2
     return _print_report(report, as_json=args.json)
 
@@ -134,14 +141,18 @@ def _rounds_text(view: RunView) -> str:
 
 async def _rounds(args: argparse.Namespace) -> int:
     settings = _settings(args)
+    db = _db(args, settings)
+    if not db.is_file():
+        print(f"no saved run {args.run_id!r} in {db}")
+        return 2
     index = EvidenceIndex.from_directory(settings.corpus_dir)
-    async with open_checkpointer(_db(args, settings)) as saver:
+    async with open_checkpointer(db) as saver:
         # Inspection reads checkpoints only; the model is never called.
         pipeline = Pipeline(FakeModel(), index, settings, saver)
         try:
             view = await pipeline.inspect(args.run_id)
         except RunNotFoundError:
-            print(f"no saved run {args.run_id!r} in {_db(args, settings)}")
+            print(f"no saved run {args.run_id!r} in {db}")
             return 2
     print(view.model_dump_json(indent=2) if args.json else _rounds_text(view))
     return 0

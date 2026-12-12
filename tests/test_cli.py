@@ -80,3 +80,7 @@ def test_checkpointed_run_rounds_and_resume(
     assert "already exists" in capsys.readouterr().out
     assert main(["resume", "nope", "--db", db]) == 2
     assert main(["rounds", "nope", "--db", db]) == 2
+    missing = tmp_path / "new" / "runs.sqlite"
+    assert main(["rounds", "demo", "--db", str(missing)]) == 2
+    assert main(["resume", "demo", "--db", str(missing)]) == 2
+    assert not missing.parent.exists()  # reading never creates a database

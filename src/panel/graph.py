@@ -106,6 +106,10 @@ class RunExistsError(ValueError):
     """The run id already has checkpoints; resume it or pick another id."""
 
 
+class ModelMismatchError(ValueError):
+    """A resume would finish the run with a different model than the one that started it."""
+
+
 class Pipeline:
     def __init__(
         self,
@@ -140,6 +144,8 @@ class Pipeline:
         # rounds, so an existing id is refused.
         if run_id is not None and (await self.graph.aget_state(config)).values:
             raise RunExistsError(run_id)
+        if run_id is not None:
+            config["metadata"] = {"panel_model": self._model_label()}
         state = await self.graph.ainvoke(
             {"task": task, "round": 0}, config=config, durability=self._durability()
         )
@@ -156,7 +162,16 @@ class Pipeline:
         snapshot = await self.graph.aget_state(config)
         if not snapshot.values:
             raise RunNotFoundError(run_id)
+        started_with = snapshot.metadata.get("panel_model") if snapshot.metadata else None
+        if snapshot.next and started_with != self._model_label():
+            # The default provider is the fake, so resuming a Claude run without saying so
+            # would quietly finish it with fake drafts and verdicts.
+            raise ModelMismatchError(
+                f"run {run_id!r} started with {started_with}; "
+                f"this resume would use {self._model_label()}"
+            )
         if snapshot.next:
+            config["metadata"] = {"panel_model": self._model_label()}
             state = await self.graph.ainvoke(None, config=config, durability=self._durability())
         else:
             state = snapshot.values
@@ -418,6 +433,10 @@ class Pipeline:
                 raise ValueError("a run id needs a pipeline built with a checkpointer")
             config["configurable"] = {"thread_id": run_id}
         return config
+
+    def _model_label(self) -> str:
+        s = self.settings
+        return f"anthropic:{s.anthropic_model}" if s.provider == "anthropic" else s.provider
 
     def _durability(self) -> Literal["sync"] | None:
         # LangGraph's default writes checkpoints in the background while the next step runs,

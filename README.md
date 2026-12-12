@@ -230,9 +230,11 @@ uninterrupted run. One raises it during a retry in round 2 and checks that the s
 ends with two attempts, not a fresh budget. Resuming a run that already finished returns its
 report and calls no model.
 
-Resume uses the current settings and model, not the ones the run started with, so a run
-started with `--scenario` resumes without the injected faults, and a changed
-`PANEL_MAX_ATTEMPTS` applies to the rest of the run. Reusing an existing id with `panel run`
+Each checkpoint records which model started the run (`fake`, or `anthropic:` and the model
+name), and resume refuses to continue with a different one. Without that check, a Claude run
+resumed without `--provider anthropic` would be finished by the fake model and reported like
+any other run. Other settings are read fresh, so a changed `PANEL_MAX_ATTEMPTS` applies to
+the rest of the run, and a run started with `--scenario` resumes without the injected faults. Reusing an existing id with `panel run`
 is refused, because the second run would mix its rounds into the first run's history.
 
 `panel rounds ID` reads the checkpoint history and prints every section as `decide` left it
@@ -472,7 +474,7 @@ instead of asking a writer to fill a gap the judge would then have to catch.
   machine. Several workers sharing runs would need a server-backed checkpointer such as
   LangGraph's Postgres saver, which this project does not include. The Docker image runs as
   a non-root user who cannot write to its working directory, so checkpointing there needs
-  `--db` pointed at a writable path such as a mounted volume.
+  `--db` or `PANEL_CHECKPOINT_DB` pointed at a writable path such as a mounted volume.
 * **A timeout does not cancel the provider's work.** The client stops waiting at the
   deadline, but a request the API already accepted may still be billed.
 

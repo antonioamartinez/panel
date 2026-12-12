@@ -11,7 +11,7 @@ import pytest
 
 from panel.cli import _rounds_text
 from panel.config import DEMO_TASK, Settings
-from panel.graph import Pipeline, RunExistsError, RunNotFoundError
+from panel.graph import ModelMismatchError, Pipeline, RunExistsError, RunNotFoundError
 from panel.llm import FakeModel, Fault, FaultInjector, FaultKind, ModelCall, ModelReply
 from panel.models import (
     Attempt,
@@ -32,6 +32,7 @@ class Recording(FakeModel):
     """Records every call; raises an unexpected error on chosen calls, like a process dying."""
 
     def __init__(self, crash_on: set[tuple[str, str, int]] | None = None) -> None:
+        super().__init__()
         self.calls: list[tuple[str, str]] = []
         self.crash_on = crash_on or set()
 
@@ -209,4 +210,21 @@ async def test_resume_after_the_process_is_killed(
 
     # Only the judge call that was hanging runs again; everything else came from disk.
     assert pipeline.model.calls == [("judge", LAST)]  # type: ignore[attr-defined]
+    assert report.status is RunStatus.COMPLETE
+
+
+async def test_resume_refuses_a_different_model(
+    tmp_path: Path, index: EvidenceIndex, settings: Settings
+) -> None:
+    db = tmp_path / "runs.sqlite"
+    async with open_checkpointer(db) as saver:
+        crashing = Recording(crash_on={("judge", LAST, 1)})
+        with pytest.raises(RuntimeError):
+            await Pipeline(crashing, index, settings, saver).run(DEMO_TASK, "r1")
+        claude = settings.model_copy(update={"provider": "anthropic"})
+        model = Recording()
+        with pytest.raises(ModelMismatchError, match="started with fake"):
+            await Pipeline(model, index, claude, saver).resume("r1")
+        assert model.calls == []
+        report, _ = await Pipeline(model, index, settings, saver).resume("r1")
     assert report.status is RunStatus.COMPLETE
