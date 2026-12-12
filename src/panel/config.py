@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -36,6 +37,17 @@ class Settings(BaseSettings):
     anthropic_model: str = "claude-sonnet-5-5"
     anthropic_effort: Effort = "medium"
     anthropic_max_tokens: int = 4096
+
+
+# Settings that belong to the process rather than the run: where the checkpoints are, and the
+# model. Resume checks the model instead of taking it from the run, so finishing a Claude run
+# always needs `--provider anthropic` and is never a surprise.
+PER_PROCESS = frozenset({"checkpoint_db", "provider", "anthropic_model"})
+
+
+def settings_for_run(saved: Mapping[str, Any], current: Settings) -> Settings:
+    """The settings a checkpointed run started with, so a resume finishes it the same way."""
+    return Settings.model_validate({**saved, **current.model_dump(include=set(PER_PROCESS))})
 
 
 DEMO_TASK = (

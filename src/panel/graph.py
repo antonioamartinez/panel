@@ -26,7 +26,7 @@ from pydantic import BaseModel
 
 from panel.brief import build_report
 from panel.checks import structural_issues
-from panel.config import Settings
+from panel.config import Settings, settings_for_run
 from panel.llm.base import (
     LanguageModel,
     MalformedOutputError,
@@ -50,7 +50,7 @@ from panel.models import (
     Usage,
     Verdict,
 )
-from panel.persist import RoundView, RunView, SectionView
+from panel.persist import RoundView, RunView, SectionView, claim_run, settings_from
 from panel.policy import Escalate, next_action
 from panel.prompts import (
     JUDGE_SYSTEM,
@@ -141,11 +141,15 @@ class Pipeline:
             raise ValueError("pass a run_id exactly when the pipeline has a checkpointer")
         config = self._config(run_id)
         # A second run on the same id would append to the first run's history and mix their
-        # rounds, so an existing id is refused.
-        if run_id is not None and (await self.graph.aget_state(config)).values:
-            raise RunExistsError(run_id)
+        # rounds, so an existing id is refused. The state check covers runs saved before
+        # claims existed; the claim covers two runs that start at the same moment.
         if run_id is not None:
-            config["metadata"] = {"panel_model": self._model_label()}
+            assert self.checkpointer is not None
+            if (await self.graph.aget_state(config)).values or not await claim_run(
+                self.checkpointer, run_id
+            ):
+                raise RunExistsError(run_id)
+            config["metadata"] = self._metadata()
         state = await self.graph.ainvoke(
             {"task": task, "round": 0}, config=config, durability=self._durability()
         )
@@ -157,11 +161,18 @@ class Pipeline:
         Branches that finished in an interrupted superstep were saved as pending writes, so
         only the work that was lost runs again. A run that already finished returns its
         report without calling a model.
+
+        The run keeps the settings it started with, except the model, which must match, and
+        the checkpoint file. Build the model and index for the resume from those settings
+        too (`persist.saved_settings` and `config.settings_for_run`), as `panel resume` does.
         """
-        config = self._config(run_id)
-        snapshot = await self.graph.aget_state(config)
+        snapshot = await self.graph.aget_state(self._config(run_id))
         if not snapshot.values:
             raise RunNotFoundError(run_id)
+        saved = settings_from(snapshot.metadata)
+        if saved is not None:
+            self.settings = settings_for_run(saved, self.settings)
+        config = self._config(run_id)
         started_with = snapshot.metadata.get("panel_model") if snapshot.metadata else None
         if snapshot.next and started_with != self._model_label():
             # The default provider is the fake, so resuming a Claude run without saying so
@@ -171,7 +182,7 @@ class Pipeline:
                 f"this resume would use {self._model_label()}"
             )
         if snapshot.next:
-            config["metadata"] = {"panel_model": self._model_label()}
+            config["metadata"] = self._metadata()
             state = await self.graph.ainvoke(None, config=config, durability=self._durability())
         else:
             state = snapshot.values
@@ -433,6 +444,15 @@ class Pipeline:
                 raise ValueError("a run id needs a pipeline built with a checkpointer")
             config["configurable"] = {"thread_id": run_id}
         return config
+
+    def _metadata(self) -> dict[str, Any]:
+        # Saved with every checkpoint: the model, so resume can refuse another one, and the
+        # settings, so resume finishes the run the way it started. LangGraph keeps only plain
+        # values in checkpoint metadata, so the settings go in as a JSON string.
+        return {
+            "panel_model": self._model_label(),
+            "panel_settings": self.settings.model_dump_json(),
+        }
 
     def _model_label(self) -> str:
         s = self.settings

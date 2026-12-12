@@ -6,12 +6,13 @@ import signal
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 
 from panel.cli import _rounds_text
-from panel.config import DEMO_TASK, Settings
+from panel.config import DEMO_TASK, Settings, settings_for_run
 from panel.eval.recovery import load_scenarios
 from panel.graph import ModelMismatchError, Pipeline, RunExistsError, RunNotFoundError
 from panel.llm import FakeModel, Fault, FaultInjector, FaultKind, ModelCall, ModelReply
@@ -23,7 +24,7 @@ from panel.models import (
     SectionRecord,
     SectionStatus,
 )
-from panel.persist import open_checkpointer
+from panel.persist import open_checkpointer, saved_settings
 from panel.retrieval import EvidenceIndex
 from panel.retrieval.models import Chunk
 from tests.conftest import ROOT
@@ -248,3 +249,74 @@ async def test_resume_refuses_a_different_model(
         assert model.calls == []
         report, _ = await Pipeline(model, index, settings, saver).resume("r1")
     assert report.status is RunStatus.COMPLETE
+
+
+def _check_together(pipelines: list[Pipeline]) -> None:
+    """Hold each pipeline after its check for an existing run until all have checked.
+
+    Only the first call is held: LangGraph reads the state again while it runs.
+    """
+    barrier = asyncio.Barrier(len(pipelines))
+    for pipeline in pipelines:
+        check = pipeline.graph.aget_state
+        first = [True]
+
+        async def held(*args: Any, _check: Any = check, _first: Any = first, **kw: Any) -> Any:
+            state = await _check(*args, **kw)
+            if _first.pop() if _first else False:
+                await barrier.wait()
+            return state
+
+        pipeline.graph.aget_state = held  # type: ignore[method-assign]
+
+
+async def test_two_runs_on_one_id_at_once_start_only_one(
+    tmp_path: Path, index: EvidenceIndex, settings: Settings
+) -> None:
+    # Each run has its own connection, like two `panel run` processes, and both find no
+    # checkpoint before either writes one.
+    db = tmp_path / "runs.sqlite"
+    async with open_checkpointer(db) as first, open_checkpointer(db) as second:
+        pipelines = [Pipeline(FakeModel(), index, settings, s) for s in (first, second)]
+        _check_together(pipelines)
+        results = await asyncio.gather(
+            *(p.run(DEMO_TASK, "r1") for p in pipelines), return_exceptions=True
+        )
+    assert sorted(type(r).__name__ for r in results) == ["RunExistsError", "RunReport"]
+
+
+async def test_claims_without_sqlite(index: EvidenceIndex, settings: Settings) -> None:
+    saver = InMemorySaver()
+    pipelines = [Pipeline(FakeModel(), index, settings, saver) for _ in range(2)]
+    _check_together(pipelines)
+    results = await asyncio.gather(
+        *(p.run(DEMO_TASK, "r1") for p in pipelines), return_exceptions=True
+    )
+    assert sorted(type(r).__name__ for r in results) == ["RunExistsError", "RunReport"]
+
+
+async def test_resume_keeps_the_settings_the_run_started_with(
+    tmp_path: Path, index: EvidenceIndex, settings: Settings
+) -> None:
+    db = tmp_path / "runs.sqlite"
+    started = settings.model_copy(update={"max_attempts": 2, "min_words": 30})
+    async with open_checkpointer(db) as saver:
+        crashing = Recording(crash_on={("judge", LAST, 1)})
+        with pytest.raises(RuntimeError):
+            await Pipeline(crashing, index, started, saver).run(DEMO_TASK, "r1")
+        assert (await saved_settings(saver, "r1") or {})["max_attempts"] == 2
+        assert await saved_settings(saver, "missing") is None
+
+        changed = settings.model_copy(update={"max_attempts": 5, "min_words": 10})
+        pipeline = Pipeline(Recording(), index, changed, saver)
+        report, _ = await pipeline.resume("r1")
+
+    assert report.status is RunStatus.COMPLETE
+    assert (pipeline.settings.max_attempts, pipeline.settings.min_words) == (2, 30)
+    # The model and the checkpoint file still come from the resume, not the run.
+    assert (
+        settings_for_run(
+            started.model_dump(mode="json"), changed.model_copy(update={"provider": "anthropic"})
+        ).provider
+        == "anthropic"
+    )

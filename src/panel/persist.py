@@ -13,11 +13,16 @@ A test round-trips a full run and fails on either.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+import json
+import sqlite3
+import weakref
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 import aiosqlite
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from pydantic import BaseModel
@@ -48,6 +53,54 @@ async def open_checkpointer(path: Path) -> AsyncIterator[AsyncSqliteSaver]:
     path.parent.mkdir(parents=True, exist_ok=True)
     async with aiosqlite.connect(path) as conn:
         yield AsyncSqliteSaver(conn, serde=serializer())
+
+
+# Run ids claimed in savers other than SQLite, such as the in-memory one tests use.
+_claimed: weakref.WeakKeyDictionary[BaseCheckpointSaver[str], set[str]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+async def claim_run(saver: BaseCheckpointSaver[str], run_id: str) -> bool:
+    """Reserve `run_id` for a new run. False if another run already holds it.
+
+    Two runs started on the same id at the same moment can both find no checkpoint before
+    either writes one, and their rounds would then mix in one history. The claim is a single
+    insert under a primary key, so SQLite lets exactly one of them through, across processes.
+    """
+    if isinstance(saver, AsyncSqliteSaver):
+        async with saver.lock:
+            conn = saver.conn
+            await conn.execute("CREATE TABLE IF NOT EXISTS panel_runs (run_id TEXT PRIMARY KEY)")
+            try:
+                await conn.execute("INSERT INTO panel_runs (run_id) VALUES (?)", (run_id,))
+            except sqlite3.IntegrityError:
+                await conn.rollback()
+                return False
+            await conn.commit()
+        return True
+    # Without an await between the check and the add, no other task can claim in between.
+    claimed = _claimed.setdefault(saver, set())
+    if run_id in claimed:
+        return False
+    claimed.add(run_id)
+    return True
+
+
+async def saved_settings(saver: BaseCheckpointSaver[str], run_id: str) -> dict[str, Any] | None:
+    """The settings a run started with, or None for a missing run or one saved before
+    panel stored them."""
+    found = await saver.aget_tuple({"configurable": {"thread_id": run_id}})
+    return settings_from(found.metadata) if found is not None else None
+
+
+def settings_from(metadata: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """The run's settings from a checkpoint's metadata, if it holds them."""
+    value = metadata.get("panel_settings") if metadata else None
+    if not isinstance(value, str):
+        return None
+    settings = json.loads(value)
+    return settings if isinstance(settings, dict) else None
 
 
 class SectionView(BaseModel):

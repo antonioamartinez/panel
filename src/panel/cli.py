@@ -10,13 +10,13 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from panel.config import DEMO_TASK, Settings
+from panel.config import DEMO_TASK, Settings, settings_for_run
 from panel.eval.judge import JudgeReport, evaluate_judge
 from panel.eval.recovery import RecoveryReport, evaluate_recovery, load_scenarios
 from panel.graph import ModelMismatchError, Pipeline, RunExistsError, RunNotFoundError
 from panel.llm import FakeModel, FaultInjector, build_model
 from panel.models import RunReport
-from panel.persist import RunView, open_checkpointer
+from panel.persist import RunView, open_checkpointer, saved_settings
 from panel.retrieval import EvidenceIndex
 
 EVAL_DIR = Path("data/eval")
@@ -97,8 +97,12 @@ async def _resume(args: argparse.Namespace) -> int:
     if not db.is_file():  # reading must not create an empty database
         print(f"no saved run {args.run_id!r} in {db}")
         return 2
-    index = EvidenceIndex.from_directory(settings.corpus_dir)
     async with open_checkpointer(db) as saver:
+        # The run finishes with the corpus, limits and model options it started with.
+        saved = await saved_settings(saver, args.run_id)
+        if saved is not None:
+            settings = settings_for_run(saved, settings)
+        index = EvidenceIndex.from_directory(settings.corpus_dir)
         pipeline = Pipeline(build_model(settings), index, settings, saver)
         try:
             report, _ = await pipeline.resume(args.run_id)
