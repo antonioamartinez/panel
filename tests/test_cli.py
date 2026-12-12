@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -75,6 +76,12 @@ def test_checkpointed_run_rounds_and_resume(
 
     assert main(["resume", "demo", "--db", db]) == 0
     assert "run partial in 3 round(s)" in capsys.readouterr().out
+    # The scenario's short call timeout is for its injected faults, which a resume drops.
+    with sqlite3.connect(db) as conn:
+        (metadata,) = conn.execute(
+            "SELECT metadata FROM checkpoints WHERE thread_id = 'demo' LIMIT 1"
+        ).fetchone()
+    assert json.loads(json.loads(metadata)["panel_settings"])["call_timeout_s"] == 90.0
 
     assert main(["run", "--run-id", "demo", "--db", db]) == 2
     assert "already exists" in capsys.readouterr().out
