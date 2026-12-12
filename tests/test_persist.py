@@ -17,6 +17,7 @@ from panel.eval.recovery import load_scenarios
 from panel.graph import (
     ModelMismatchError,
     Pipeline,
+    ResumeSettingsError,
     RunExistsError,
     RunNotFoundError,
     open_for_resume,
@@ -232,7 +233,9 @@ async def test_resume_after_the_process_is_killed(
         await proc.wait()
 
     async with open_checkpointer(db) as saver:
-        pipeline = Pipeline(Recording(), index, settings, saver)
+        # Resume with the call timeout the run started with (crash_run.py sets it).
+        started = settings.model_copy(update={"call_timeout_s": 3600})
+        pipeline = Pipeline(Recording(), index, started, saver)
         report, _ = await pipeline.resume("r1")
 
     # Only the judge call that was hanging runs again; everything else came from disk.
@@ -348,12 +351,26 @@ class FailsFirstWrite(InMemorySaver):
 
 
 async def test_a_run_that_saved_nothing_gives_its_id_back(
-    index: EvidenceIndex, settings: Settings
+    tmp_path: Path, index: EvidenceIndex, settings: Settings
 ) -> None:
     saver = FailsFirstWrite()
     with pytest.raises(RuntimeError, match="locked"):
         await Pipeline(FakeModel(), index, settings, saver).run(DEMO_TASK, "r1")
     report = await Pipeline(FakeModel(), index, settings, saver).run(DEMO_TASK, "r1")
+    assert report.status is RunStatus.COMPLETE
+
+    # The same with SQLite, where the claim is a row.
+    async with open_checkpointer(tmp_path / "runs.sqlite") as sqlite:
+        put = sqlite.aput
+
+        async def fails(*args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("database is locked")
+
+        sqlite.aput = fails  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="locked"):
+            await Pipeline(FakeModel(), index, settings, sqlite).run(DEMO_TASK, "r1")
+        sqlite.aput = put  # type: ignore[method-assign]
+        report = await Pipeline(FakeModel(), index, settings, sqlite).run(DEMO_TASK, "r1")
     assert report.status is RunStatus.COMPLETE
 
 
@@ -380,3 +397,17 @@ async def test_open_for_resume_builds_from_the_run_settings(
     assert pipeline.settings.call_timeout_s == started.call_timeout_s
     assert pipeline.settings.checkpoint_db == db
     assert len(pipeline.index.chunks) == len(index.chunks)
+
+
+async def test_resume_refuses_a_model_built_from_other_settings(
+    tmp_path: Path, index: EvidenceIndex, settings: Settings
+) -> None:
+    async with open_checkpointer(tmp_path / "runs.sqlite") as saver:
+        crashing = Recording(crash_on={("judge", LAST, 1)})
+        with pytest.raises(RuntimeError):
+            await Pipeline(crashing, index, settings, saver).run(DEMO_TASK, "r1")
+        other = settings.model_copy(update={"call_timeout_s": 5.0})
+        model = Recording()
+        with pytest.raises(ResumeSettingsError, match="call_timeout_s"):
+            await Pipeline(model, index, other, saver).resume("r1")
+        assert model.calls == []

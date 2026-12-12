@@ -237,7 +237,10 @@ any other run. Each checkpoint also records the rest of the run's settings, and 
 finishes the run with them: the corpus, the attempt and word limits, the timeouts and the
 Claude effort and token limit. Changing `PANEL_MAX_ATTEMPTS` between the crash and the
 resume does not change the run. Only the provider, the model and the checkpoint file come
-from the resume. Runs saved before panel recorded settings resume with the current ones. A
+from the resume. Code that calls `Pipeline.resume` directly gets the same result by building
+the pipeline with `open_for_resume`; a pipeline whose model or index came from other corpus,
+timeout or Claude settings is refused. Runs saved before panel recorded settings resume with
+the current ones. A
 run started with `--scenario` resumes without the injected faults and without the short call
 timeout the scenario sets for them.
 

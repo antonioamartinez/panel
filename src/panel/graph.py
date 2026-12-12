@@ -119,6 +119,14 @@ class ModelMismatchError(ValueError):
     """A resume would finish the run with a different model than the one that started it."""
 
 
+class ResumeSettingsError(ValueError):
+    """The model or index given to resume was built from settings other than the run's."""
+
+
+# Settings the caller's model and index are built from, which resume can't change itself.
+BUILD_SETTINGS = ("corpus_dir", "call_timeout_s", "anthropic_effort", "anthropic_max_tokens")
+
+
 async def open_for_resume(
     saver: BaseCheckpointSaver[str], run_id: str, current: Settings
 ) -> Pipeline:
@@ -181,7 +189,7 @@ class Pipeline:
             state = await self.graph.ainvoke(
                 {"task": task, "round": 0}, config=config, durability=self._durability()
             )
-        except Exception:
+        except BaseException:  # a cancel (Ctrl-C) too
             # A run that failed before its first checkpoint can't be resumed, so its id is
             # given back rather than left claimed by nothing.
             if (
@@ -201,15 +209,27 @@ class Pipeline:
         report without calling a model.
 
         The graph keeps the settings the run started with, except the model, which must
-        match, and the checkpoint file. The model and index are the caller's: build them
-        from the run's settings with `open_for_resume`, as `panel resume` does.
+        match, and the checkpoint file. The model and index are built outside the pipeline,
+        so build them from the run's settings with `open_for_resume`, as `panel resume`
+        does; a pipeline built from other corpus or model settings is refused.
         """
         snapshot = await self.graph.aget_state(self._config(run_id))
         if not snapshot.values:
             raise RunNotFoundError(run_id)
         saved = settings_from(snapshot.metadata)
         if saved is not None:
-            self.settings = self.record_settings = settings_for_run(saved, self.settings)
+            run_settings = settings_for_run(saved, self.settings)
+            differ = [
+                name
+                for name in BUILD_SETTINGS
+                if getattr(run_settings, name) != getattr(self.settings, name)
+            ]
+            if differ:
+                raise ResumeSettingsError(
+                    f"run {run_id!r} started with other {', '.join(differ)}; "
+                    "build the pipeline with open_for_resume"
+                )
+            self.settings = self.record_settings = run_settings
         config = self._config(run_id)
         started_with = snapshot.metadata.get("panel_model") if snapshot.metadata else None
         if snapshot.next and started_with != self._model_label():
