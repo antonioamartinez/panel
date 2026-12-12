@@ -140,7 +140,9 @@ class Pipeline:
         # rounds, so an existing id is refused.
         if run_id is not None and (await self.graph.aget_state(config)).values:
             raise RunExistsError(run_id)
-        state = await self.graph.ainvoke({"task": task, "round": 0}, config=config)
+        state = await self.graph.ainvoke(
+            {"task": task, "round": 0}, config=config, durability=self._durability()
+        )
         return self._result(state)
 
     async def resume(self, run_id: str) -> tuple[RunReport, list[SectionRecord]]:
@@ -155,7 +157,7 @@ class Pipeline:
         if not snapshot.values:
             raise RunNotFoundError(run_id)
         if snapshot.next:
-            state = await self.graph.ainvoke(None, config=config)
+            state = await self.graph.ainvoke(None, config=config, durability=self._durability())
         else:
             state = snapshot.values
         return self._result(state)
@@ -190,12 +192,14 @@ class Pipeline:
             )
         latest = history[-1]
         report = latest.values.get("report")
+        if report is not None and not isinstance(report, RunReport):
+            raise TypeError(f"run {run_id!r} stored a {type(report).__name__}, not a RunReport")
         return RunView(
             run_id=run_id,
             finished=not latest.next,
             next=sorted(set(latest.next)),
             rounds=rounds,
-            report=report if isinstance(report, RunReport) else None,
+            report=report,
         )
 
     # ---- graph ----------------------------------------------------------------------
@@ -402,8 +406,9 @@ class Pipeline:
     def _config(self, run_id: str | None) -> RunnableConfig:
         s = self.settings
         # plan and assemble, plus four supersteps per round (write, collect, judge, decide).
-        # LangGraph applies the limit per invocation, so a resumed run gets at most the steps
-        # the original had left, never more.
+        # LangGraph counts the limit per invocation, so a resumed run gets a fresh limit. It
+        # still ends, because each section's attempts are kept in the checkpointed state and
+        # `decide` escalates once they reach `max_attempts`.
         config: RunnableConfig = {
             "recursion_limit": 4 * s.max_attempts + 6,
             "max_concurrency": s.max_concurrency,
@@ -413,6 +418,11 @@ class Pipeline:
                 raise ValueError("a run id needs a pipeline built with a checkpointer")
             config["configurable"] = {"thread_id": run_id}
         return config
+
+    def _durability(self) -> Literal["sync"] | None:
+        # LangGraph's default writes checkpoints in the background while the next step runs,
+        # so a process killed mid-run can lose the latest one. "sync" waits for each write.
+        return "sync" if self.checkpointer is not None else None
 
     @staticmethod
     def _result(state: dict[str, Any]) -> tuple[RunReport, list[SectionRecord]]:

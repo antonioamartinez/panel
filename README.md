@@ -215,19 +215,25 @@ attempts: the feedback it was given, the evidence, the draft, the failure and th
 ## Checkpoints and resume
 
 `panel run --run-id ID` compiles the graph with LangGraph's SQLite checkpointer
-(`langgraph-checkpoint-sqlite`), which saves the state after every superstep. Without
-`--run-id` nothing is written and a run behaves as before.
+(`langgraph-checkpoint-sqlite`), which saves the state after every superstep. It runs with
+LangGraph's `durability="sync"`, so each checkpoint is on disk before the next step starts;
+the default writes them in the background, where a killed process can lose the latest one.
+Without `--run-id` nothing is written and a run behaves as before.
 
 If the process dies partway, `panel resume ID` continues from the last checkpoint. LangGraph
 also saves the result of each parallel branch that finished inside the interrupted step, so
-only the lost work runs again. A test kills the run in the middle of the judge step, while
-one section's judge call is in flight, resumes in a new connection, and checks that resume makes exactly one model call
-(that judge) and produces the same brief as an uninterrupted run. Another kills it during a
-retry in round 2 and checks that the section still ends with two attempts, not a fresh
-budget. Resuming a run that already finished returns its report and calls no model. Resume
-builds the model from the current settings, so a run started with `--scenario` resumes
-without the injected faults. Reusing an existing id with `panel run` is refused, because the
-second run would mix its rounds into the first run's history.
+only the lost work runs again. Three tests check this. One starts a run in a subprocess,
+lets three of the four judge calls answer while the fourth hangs, kills the process with
+SIGKILL, and checks that resume makes exactly one model call (that judge). One raises an
+unexpected error in the same place and checks that the resumed brief is identical to an
+uninterrupted run. One raises it during a retry in round 2 and checks that the section still
+ends with two attempts, not a fresh budget. Resuming a run that already finished returns its
+report and calls no model.
+
+Resume uses the current settings and model, not the ones the run started with, so a run
+started with `--scenario` resumes without the injected faults, and a changed
+`PANEL_MAX_ATTEMPTS` applies to the rest of the run. Reusing an existing id with `panel run`
+is refused, because the second run would mix its rounds into the first run's history.
 
 `panel rounds ID` reads the checkpoint history and prints every section as `decide` left it
 at the end of each round: status, attempts, the latest failure, which sections are being
@@ -269,7 +275,8 @@ Checkpoints hold panel's own Pydantic records, so the serializer gets an explici
 of those types (`src/panel/persist.py`). Without one, LangGraph will load any class named in
 the database and logs that it will stop doing so in a future version. With a list that
 misses a type, a record silently comes back as a plain dict. A test round-trips a full run
-through a new connection and fails on either. The allowlist limits which classes a
+through a new connection, checks the nested records come back as models, and fails on any
+warning from LangGraph. The allowlist limits which classes a
 checkpoint can name; it is still not a reason to load a database you did not write.
 
 ## Failure handling
@@ -473,11 +480,11 @@ instead of asking a writer to fill a gap the judge would then have to catch.
 
 ```text
 src/panel/
-  graph.py          the LangGraph pipeline, call_model and review
+  graph.py          the LangGraph pipeline, call_model, review, resume and inspect
   policy.py         retry or escalate, and the feedback for each failure kind
   checks.py         deterministic draft checks (and the fake judge's heuristics)
   brief.py          final markdown, citation renumbering, run status
-  persist.py        SQLite checkpointer, serializer allowlist, per-round views
+  persist.py        SQLite checkpointer, serializer allowlist, per-round view models
   models.py         wire models, failures, per-section state, run report
   prompts.py        system prompts and typed prompt contexts
   llm/              provider interface, Anthropic adapter, fake model, fault injector

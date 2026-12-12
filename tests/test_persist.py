@@ -1,16 +1,31 @@
 from __future__ import annotations
 
+import asyncio
 import logging
+import signal
+import sys
+import time
 from pathlib import Path
 
 import pytest
 
+from panel.cli import _rounds_text
 from panel.config import DEMO_TASK, Settings
 from panel.graph import Pipeline, RunExistsError, RunNotFoundError
 from panel.llm import FakeModel, Fault, FaultInjector, FaultKind, ModelCall, ModelReply
-from panel.models import FailureKind, RunStatus, SectionRecord, SectionStatus
+from panel.models import (
+    Attempt,
+    DraftOutput,
+    FailureKind,
+    RunStatus,
+    SectionRecord,
+    SectionStatus,
+    Verdict,
+)
 from panel.persist import open_checkpointer
 from panel.retrieval import EvidenceIndex
+from panel.retrieval.models import Chunk
+from tests.conftest import ROOT
 
 
 class Recording(FakeModel):
@@ -42,11 +57,18 @@ async def test_checkpoints_round_trip_with_panel_types(
         pipeline = Pipeline(FakeModel(), index, settings, saver)
         report, records = await pipeline.resume("r1")
         view = await pipeline.inspect("r1")
-    # A type missing from the allowlist would come back as a dict and log a warning.
+    # A type missing from the allowlist would come back as a dict, and LangGraph's serializer
+    # logs a warning for any type it loads without being told to.
     assert report.status is RunStatus.COMPLETE
-    assert all(isinstance(r, SectionRecord) for r in records)
     assert view.finished
-    assert [m for m in caplog.messages if "msgpack" in m or "eserializ" in m] == []
+    assert [r for r in caplog.records if r.name.startswith("langgraph")] == []
+    for record in records:
+        assert isinstance(record, SectionRecord)
+        attempt = record.attempts[0]
+        assert isinstance(attempt, Attempt)
+        assert isinstance(attempt.draft, DraftOutput)
+        assert isinstance(attempt.verdict, Verdict)
+        assert all(isinstance(c, Chunk) for c in attempt.evidence)
 
 
 async def test_resume_after_a_crash_reruns_only_the_lost_work(
@@ -63,6 +85,7 @@ async def test_resume_after_a_crash_reruns_only_the_lost_work(
         view = await pipeline.inspect("r1")
         assert not view.finished
         assert view.next == ["judge"]
+        assert _rounds_text(view).endswith("run unfinished; resume would run: judge")
         report, _ = await pipeline.resume("r1")
 
     # The plan, the four drafts and three verdicts were saved; only the lost verdict reruns.
@@ -160,3 +183,30 @@ async def test_run_ids_are_checked(
             await pipeline.run(DEMO_TASK, "r1")
     with pytest.raises(ValueError, match="run_id"):
         await Pipeline(FakeModel(), index, settings).run(DEMO_TASK, "r1")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs SIGKILL")
+async def test_resume_after_the_process_is_killed(
+    tmp_path: Path, index: EvidenceIndex, settings: Settings
+) -> None:
+    db, marker = tmp_path / "runs.sqlite", tmp_path / "hanging"
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable, str(ROOT / "tests" / "crash_run.py"), str(db), str(marker), cwd=ROOT
+    )
+    try:
+        deadline = time.monotonic() + 60
+        while not marker.exists():
+            assert proc.returncode is None, "the run exited before the judge call hung"
+            assert time.monotonic() < deadline, "the judge call never hung"
+            await asyncio.sleep(0.05)
+    finally:
+        proc.send_signal(signal.SIGKILL)  # no cleanup, no exception unwinding
+        await proc.wait()
+
+    async with open_checkpointer(db) as saver:
+        pipeline = Pipeline(Recording(), index, settings, saver)
+        report, _ = await pipeline.resume("r1")
+
+    # Only the judge call that was hanging runs again; everything else came from disk.
+    assert pipeline.model.calls == [("judge", LAST)]  # type: ignore[attr-defined]
+    assert report.status is RunStatus.COMPLETE
