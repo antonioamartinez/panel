@@ -14,7 +14,13 @@ from langgraph.checkpoint.memory import InMemorySaver
 from panel.cli import _rounds_text
 from panel.config import DEMO_TASK, Settings, settings_for_run
 from panel.eval.recovery import load_scenarios
-from panel.graph import ModelMismatchError, Pipeline, RunExistsError, RunNotFoundError
+from panel.graph import (
+    ModelMismatchError,
+    Pipeline,
+    RunExistsError,
+    RunNotFoundError,
+    open_for_resume,
+)
 from panel.llm import FakeModel, Fault, FaultInjector, FaultKind, ModelCall, ModelReply
 from panel.models import (
     Attempt,
@@ -264,7 +270,8 @@ def _check_together(pipelines: list[Pipeline]) -> None:
         async def held(*args: Any, _check: Any = check, _first: Any = first, **kw: Any) -> Any:
             state = await _check(*args, **kw)
             if _first.pop() if _first else False:
-                await barrier.wait()
+                async with asyncio.timeout(10):  # fail rather than hang if the other never comes
+                    await barrier.wait()
             return state
 
         pipeline.graph.aget_state = held  # type: ignore[method-assign]
@@ -276,6 +283,10 @@ async def test_two_runs_on_one_id_at_once_start_only_one(
     # Each run has its own connection, like two `panel run` processes, and both find no
     # checkpoint before either writes one.
     db = tmp_path / "runs.sqlite"
+    # LangGraph switches a new file to WAL on first use, and two connections doing that at
+    # once can fail with "database is locked". Create the file first, as an earlier run would.
+    async with open_checkpointer(db) as saver:
+        await saver.setup()
     async with open_checkpointer(db) as first, open_checkpointer(db) as second:
         pipelines = [Pipeline(FakeModel(), index, settings, s) for s in (first, second)]
         _check_together(pipelines)
@@ -320,3 +331,52 @@ async def test_resume_keeps_the_settings_the_run_started_with(
         ).provider
         == "anthropic"
     )
+
+
+class FailsFirstWrite(InMemorySaver):
+    """A saver whose first checkpoint write fails, like a locked database."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.failed = False
+
+    async def aput(self, *args: Any, **kwargs: Any) -> Any:
+        if not self.failed:
+            self.failed = True
+            raise RuntimeError("database is locked")
+        return await super().aput(*args, **kwargs)
+
+
+async def test_a_run_that_saved_nothing_gives_its_id_back(
+    index: EvidenceIndex, settings: Settings
+) -> None:
+    saver = FailsFirstWrite()
+    with pytest.raises(RuntimeError, match="locked"):
+        await Pipeline(FakeModel(), index, settings, saver).run(DEMO_TASK, "r1")
+    report = await Pipeline(FakeModel(), index, settings, saver).run(DEMO_TASK, "r1")
+    assert report.status is RunStatus.COMPLETE
+
+
+async def test_open_for_resume_builds_from_the_run_settings(
+    tmp_path: Path, index: EvidenceIndex, settings: Settings
+) -> None:
+    db = tmp_path / "runs.sqlite"
+    started = settings.model_copy(update={"corpus_dir": ROOT / "data" / "corpus"})
+    # Recorded without the short timeout a scenario sets for its injected hangs.
+    fast = started.model_copy(update={"call_timeout_s": 0.1})
+    async with open_checkpointer(db) as saver:
+        crashing = Recording(crash_on={("judge", LAST, 1)})
+        with pytest.raises(RuntimeError):
+            await Pipeline(crashing, index, fast, saver, record_settings=started).run(
+                DEMO_TASK, "r1"
+            )
+        current = settings.model_copy(
+            update={"corpus_dir": tmp_path / "missing", "checkpoint_db": db}
+        )
+        pipeline = await open_for_resume(saver, "r1", current)
+        report, _ = await pipeline.resume("r1")
+    assert report.status is RunStatus.COMPLETE
+    assert pipeline.settings.corpus_dir == started.corpus_dir
+    assert pipeline.settings.call_timeout_s == started.call_timeout_s
+    assert pipeline.settings.checkpoint_db == db
+    assert len(pipeline.index.chunks) == len(index.chunks)

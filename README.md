@@ -236,9 +236,10 @@ resumed without `--provider anthropic` would be finished by the fake model and r
 any other run. Each checkpoint also records the rest of the run's settings, and resume
 finishes the run with them: the corpus, the attempt and word limits, the timeouts and the
 Claude effort and token limit. Changing `PANEL_MAX_ATTEMPTS` between the crash and the
-resume does not change the run. Only the model and the checkpoint file come from the resume.
-Runs saved before panel recorded settings resume with the current ones. A run started with
-`--scenario` resumes without the injected faults.
+resume does not change the run. Only the provider, the model and the checkpoint file come
+from the resume. Runs saved before panel recorded settings resume with the current ones. A
+run started with `--scenario` resumes without the injected faults and without the short call
+timeout the scenario sets for them.
 
 Reusing an existing id with `panel run` is refused, because the second run would mix its
 rounds into the first run's history. Before a run starts, panel claims its id with one
@@ -246,6 +247,7 @@ insert into a `panel_runs` table in the same SQLite file, keyed on the id. If tw
 on one id at the same moment, from two processes or two tasks, both can find no checkpoint,
 but only one insert succeeds, and the other run is refused before it calls a model. A test
 holds two runs until both have checked for a checkpoint and confirms that only one starts.
+A run that fails before its first checkpoint gives its id back, so the id can be used again.
 
 `panel rounds ID` reads the checkpoint history and prints every section as `decide` left it
 at the end of each round: status, attempts, the latest failure, which sections are being

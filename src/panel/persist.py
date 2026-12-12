@@ -87,6 +87,16 @@ async def claim_run(saver: BaseCheckpointSaver[str], run_id: str) -> bool:
     return True
 
 
+async def release_run(saver: BaseCheckpointSaver[str], run_id: str) -> None:
+    """Give back a claim, for a run that failed before it saved any checkpoint."""
+    if isinstance(saver, AsyncSqliteSaver):
+        async with saver.lock:
+            await saver.conn.execute("DELETE FROM panel_runs WHERE run_id = ?", (run_id,))
+            await saver.conn.commit()
+    else:
+        _claimed.get(saver, set()).discard(run_id)
+
+
 async def saved_settings(saver: BaseCheckpointSaver[str], run_id: str) -> dict[str, Any] | None:
     """The settings a run started with, or None for a missing run or one saved before
     panel stored them."""

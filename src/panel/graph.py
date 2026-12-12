@@ -27,6 +27,7 @@ from pydantic import BaseModel
 from panel.brief import build_report
 from panel.checks import structural_issues
 from panel.config import Settings, settings_for_run
+from panel.llm import build_model
 from panel.llm.base import (
     LanguageModel,
     MalformedOutputError,
@@ -50,7 +51,15 @@ from panel.models import (
     Usage,
     Verdict,
 )
-from panel.persist import RoundView, RunView, SectionView, claim_run, settings_from
+from panel.persist import (
+    RoundView,
+    RunView,
+    SectionView,
+    claim_run,
+    release_run,
+    saved_settings,
+    settings_from,
+)
 from panel.policy import Escalate, next_action
 from panel.prompts import (
     JUDGE_SYSTEM,
@@ -110,6 +119,18 @@ class ModelMismatchError(ValueError):
     """A resume would finish the run with a different model than the one that started it."""
 
 
+async def open_for_resume(
+    saver: BaseCheckpointSaver[str], run_id: str, current: Settings
+) -> Pipeline:
+    """A pipeline for resuming `run_id`, with the index and model built from the settings the
+    run started with. `current` supplies the model and the checkpoint file, as in
+    `settings_for_run`. A run saved before panel recorded settings uses `current`."""
+    saved = await saved_settings(saver, run_id)
+    settings = current if saved is None else settings_for_run(saved, current)
+    index = EvidenceIndex.from_directory(settings.corpus_dir)
+    return Pipeline(build_model(settings), index, settings, saver)
+
+
 class Pipeline:
     def __init__(
         self,
@@ -117,10 +138,16 @@ class Pipeline:
         index: EvidenceIndex,
         settings: Settings,
         checkpointer: BaseCheckpointSaver[str] | None = None,
+        *,
+        record_settings: Settings | None = None,
     ) -> None:
         self.model = model
         self.index = index
         self.settings = settings
+        # What a checkpointed run saves for resume. `panel run --scenario` shortens the call
+        # timeout for its injected hangs; a resume runs without the faults, so it saves the
+        # settings from before that change.
+        self.record_settings = record_settings or settings
         self.checkpointer = checkpointer
         self.graph = self._build()
 
@@ -150,9 +177,20 @@ class Pipeline:
             ):
                 raise RunExistsError(run_id)
             config["metadata"] = self._metadata()
-        state = await self.graph.ainvoke(
-            {"task": task, "round": 0}, config=config, durability=self._durability()
-        )
+        try:
+            state = await self.graph.ainvoke(
+                {"task": task, "round": 0}, config=config, durability=self._durability()
+            )
+        except Exception:
+            # A run that failed before its first checkpoint can't be resumed, so its id is
+            # given back rather than left claimed by nothing.
+            if (
+                run_id is not None
+                and self.checkpointer is not None
+                and not (await self.graph.aget_state(config)).values
+            ):
+                await release_run(self.checkpointer, run_id)
+            raise
         return self._result(state)
 
     async def resume(self, run_id: str) -> tuple[RunReport, list[SectionRecord]]:
@@ -162,16 +200,16 @@ class Pipeline:
         only the work that was lost runs again. A run that already finished returns its
         report without calling a model.
 
-        The run keeps the settings it started with, except the model, which must match, and
-        the checkpoint file. Build the model and index for the resume from those settings
-        too (`persist.saved_settings` and `config.settings_for_run`), as `panel resume` does.
+        The graph keeps the settings the run started with, except the model, which must
+        match, and the checkpoint file. The model and index are the caller's: build them
+        from the run's settings with `open_for_resume`, as `panel resume` does.
         """
         snapshot = await self.graph.aget_state(self._config(run_id))
         if not snapshot.values:
             raise RunNotFoundError(run_id)
         saved = settings_from(snapshot.metadata)
         if saved is not None:
-            self.settings = settings_for_run(saved, self.settings)
+            self.settings = self.record_settings = settings_for_run(saved, self.settings)
         config = self._config(run_id)
         started_with = snapshot.metadata.get("panel_model") if snapshot.metadata else None
         if snapshot.next and started_with != self._model_label():
@@ -451,7 +489,7 @@ class Pipeline:
         # values in checkpoint metadata, so the settings go in as a JSON string.
         return {
             "panel_model": self._model_label(),
-            "panel_settings": self.settings.model_dump_json(),
+            "panel_settings": self.record_settings.model_dump_json(),
         }
 
     def _model_label(self) -> str:

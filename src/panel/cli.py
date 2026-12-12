@@ -10,13 +10,21 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from panel.config import DEMO_TASK, Settings, settings_for_run
+from pydantic import ValidationError
+
+from panel.config import DEMO_TASK, Settings
 from panel.eval.judge import JudgeReport, evaluate_judge
 from panel.eval.recovery import RecoveryReport, evaluate_recovery, load_scenarios
-from panel.graph import ModelMismatchError, Pipeline, RunExistsError, RunNotFoundError
+from panel.graph import (
+    ModelMismatchError,
+    Pipeline,
+    RunExistsError,
+    RunNotFoundError,
+    open_for_resume,
+)
 from panel.llm import FakeModel, FaultInjector, build_model
 from panel.models import RunReport
-from panel.persist import RunView, open_checkpointer, saved_settings
+from panel.persist import RunView, open_checkpointer
 from panel.retrieval import EvidenceIndex
 
 EVAL_DIR = Path("data/eval")
@@ -53,7 +61,7 @@ def _trace(report: RunReport) -> str:
 
 
 async def _run(args: argparse.Namespace) -> int:
-    settings = _settings(args)
+    settings = recorded = _settings(args)
     index = EvidenceIndex.from_directory(settings.corpus_dir)
     model = build_model(settings)
     task = args.task or DEMO_TASK
@@ -69,7 +77,8 @@ async def _run(args: argparse.Namespace) -> int:
     if args.run_id:
         async with open_checkpointer(_db(args, settings)) as saver:
             try:
-                report = await Pipeline(model, index, settings, saver).run(task, args.run_id)
+                pipeline = Pipeline(model, index, settings, saver, record_settings=recorded)
+                report = await pipeline.run(task, args.run_id)
             except RunExistsError:
                 print(f"run {args.run_id!r} already exists; use `panel resume` or a new id")
                 return 2
@@ -99,11 +108,11 @@ async def _resume(args: argparse.Namespace) -> int:
         return 2
     async with open_checkpointer(db) as saver:
         # The run finishes with the corpus, limits and model options it started with.
-        saved = await saved_settings(saver, args.run_id)
-        if saved is not None:
-            settings = settings_for_run(saved, settings)
-        index = EvidenceIndex.from_directory(settings.corpus_dir)
-        pipeline = Pipeline(build_model(settings), index, settings, saver)
+        try:
+            pipeline = await open_for_resume(saver, args.run_id, settings)
+        except ValidationError as exc:
+            print(f"run {args.run_id!r} saved settings this version rejects:\n{exc}")
+            return 2
         try:
             report, _ = await pipeline.resume(args.run_id)
         except RunNotFoundError:
