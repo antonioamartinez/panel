@@ -46,7 +46,7 @@ the container. A failure in any step fails the build.
 A third workflow (`.github/workflows/audit.yml`) runs `pip-audit` on the locked runtime
 dependencies on every push to `main`, on every pull request and once a week, and fails on any known
 vulnerability. Four orjson advisories are ignored there because orjson has no fixed release
-yet; it comes in through LangGraph, and the workflow says when to drop them.
+yet; it comes in through langgraph-sdk and langsmith, and the workflow says when to drop them.
 
 `tests/test_injection.py` scripts a writer that obeyed an instruction planted in a passage.
 An uncited injected sentence is rejected by the deterministic checks with no judge call; a
