@@ -44,7 +44,7 @@ it: the demo run must print `run complete`, and the recovery eval must pass its 
 the container. A failure in any step fails the build.
 
 A third workflow (`.github/workflows/audit.yml`) runs `pip-audit` on the locked runtime
-dependencies on every push and pull request and once a week, and fails on any known
+dependencies on every push to `main`, on every pull request and once a week, and fails on any known
 vulnerability. Four orjson advisories are ignored there because orjson has no fixed release
 yet; it comes in through LangGraph, and the workflow says when to drop them.
 
@@ -126,7 +126,7 @@ Configuration comes from environment variables with a `PANEL_` prefix (see
 | `PANEL_ANTHROPIC_MODEL` | `claude-sonnet-5-5` | Model for all three roles when the provider is `anthropic` |
 | `PANEL_ANTHROPIC_EFFORT` | `medium` | `low` to `max` |
 | `PANEL_CHECKPOINT_DB` | `panel-runs.sqlite` | SQLite file for runs started with `--run-id` (`--db` overrides it) |
-| `PANEL_LOG_LEVEL` | `WARNING` | `INFO` logs one `model_call` line per call to stderr: role, section, outcome, seconds, tokens. Read by the CLI only |
+| `PANEL_LOG_LEVEL` | `WARNING` | `INFO` logs one `model_call` line per call to stderr: role, key, outcome, seconds, and tokens or the failure detail. Read by the CLI only |
 
 ## What a run looks like
 
