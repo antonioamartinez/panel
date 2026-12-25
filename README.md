@@ -43,6 +43,16 @@ coverage, then `panel eval --gate`. A second job builds the Docker image and smo
 it: the demo run must print `run complete`, and the recovery eval must pass its gate inside
 the container. A failure in any step fails the build.
 
+A third workflow (`.github/workflows/audit.yml`) runs `pip-audit` on the locked runtime
+dependencies on every push and pull request and once a week, and fails on any known
+vulnerability. Four orjson advisories are ignored there because orjson has no fixed release
+yet; it comes in through LangGraph, and the workflow says when to drop them.
+
+`tests/test_injection.py` scripts a writer that obeyed an instruction planted in a passage.
+An uncited injected sentence is rejected by the deterministic checks with no judge call; a
+cited note asking the judge to approve reaches the judge and never ships. Only the fake
+judge runs there, so how Claude handles the same text is not measured.
+
 `panel eval --gate` checks two evaluations against `data/eval/thresholds.json` and exits
 non-zero if either misses.
 
@@ -116,6 +126,7 @@ Configuration comes from environment variables with a `PANEL_` prefix (see
 | `PANEL_ANTHROPIC_MODEL` | `claude-sonnet-5-5` | Model for all three roles when the provider is `anthropic` |
 | `PANEL_ANTHROPIC_EFFORT` | `medium` | `low` to `max` |
 | `PANEL_CHECKPOINT_DB` | `panel-runs.sqlite` | SQLite file for runs started with `--run-id` (`--db` overrides it) |
+| `PANEL_LOG_LEVEL` | `WARNING` | `INFO` logs one `model_call` line per call to stderr: role, section, outcome, seconds, tokens. Read by the CLI only |
 
 ## What a run looks like
 

@@ -1,0 +1,38 @@
+name: audit
+
+# Fails when a locked runtime dependency (what the Docker image ships) has a known
+# vulnerability. Dependabot proposes updates; this is the gate. The weekly run catches
+# advisories published while nothing is being merged.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "41 14 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  pip-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.13"
+
+      - name: Export the locked runtime dependencies
+        run: uv export --frozen --all-extras --no-dev --no-emit-project -o requirements.txt
+
+      # The ignored ids are orjson advisories with no fixed release yet. orjson comes in
+      # through langgraph-sdk and langsmith, not from panel. Drop each id once orjson
+      # ships a fix and the lockfile picks it up.
+      - name: pip-audit
+        run: >
+          uvx pip-audit@2.10.1 --strict --require-hashes --disable-pip -r requirements.txt
+          --ignore-vuln PYSEC-2026-4403
+          --ignore-vuln PYSEC-2026-4404
+          --ignore-vuln PYSEC-2026-4405
+          --ignore-vuln PYSEC-2026-4406

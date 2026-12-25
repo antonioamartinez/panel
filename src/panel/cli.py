@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -327,6 +329,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     sub.add_parser("graph", help="print the graph as mermaid")
 
     args = parser.parse_args(argv)
+    # Logs go to stderr so they never mix with a brief or --json on stdout.
+    level = os.environ.get("PANEL_LOG_LEVEL", "WARNING").upper()
+    if level not in logging.getLevelNamesMapping():
+        print(f"PANEL_LOG_LEVEL={level!r} is not a logging level", file=sys.stderr)
+        return 2
+    logging.basicConfig(stream=sys.stderr, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    logging.getLogger("panel").setLevel(level)
     if args.command == "run":
         return asyncio.run(_run(args))
     if args.command == "resume":

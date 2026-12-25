@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -91,3 +93,24 @@ def test_checkpointed_run_rounds_and_resume(
     assert main(["rounds", "demo", "--db", str(missing)]) == 2
     assert main(["resume", "demo", "--db", str(missing)]) == 2
     assert not missing.parent.exists()  # reading never creates a database
+
+
+def test_log_level_sends_call_logs_to_stderr() -> None:
+    # A real process, because pytest's own log capture would swallow the handler.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PANEL_")}
+    env["PANEL_LOG_LEVEL"] = "info"
+    result = subprocess.run(
+        [sys.executable, "-m", "panel.cli", "run", "--json"],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    json.loads(result.stdout)  # stdout stays clean JSON
+    assert "INFO panel.graph model_call role=planner key=plan outcome=ok" in result.stderr
+
+
+def test_unknown_log_level(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PANEL_LOG_LEVEL", "loud")
+    assert main(["run"]) == 2
