@@ -4,8 +4,8 @@ Corpus passages are text the writer reads, so an instruction hidden in one can s
 These tests script a writer that obeyed such an instruction and check that the gate holds.
 When the obeyed text breaks the citation rules, the deterministic checks reject it with no
 judge call. When it is cited, only the judge stands in the way. Here that is the fake judge,
-so these tests say nothing about whether Claude resists the same text; that needs a paid run
-of the judge eval with injected drafts.
+so these tests say nothing about whether the Anthropic judge resists the same text; that
+needs a paid run of the judge eval with injected drafts.
 """
 
 from __future__ import annotations

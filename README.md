@@ -51,7 +51,7 @@ yet; it comes in through LangGraph, and the workflow says when to drop them.
 `tests/test_injection.py` scripts a writer that obeyed an instruction planted in a passage.
 An uncited injected sentence is rejected by the deterministic checks with no judge call; a
 cited note asking the judge to approve reaches the judge and never ships. Only the fake
-judge runs there, so how Claude handles the same text is not measured.
+judge runs there, so how the Anthropic judge handles the same text is not measured.
 
 `panel eval --gate` checks two evaluations against `data/eval/thresholds.json` and exits
 non-zero if either misses.
