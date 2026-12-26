@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import logging
 import operator
+import time
 from typing import Annotated, Any, Literal, TypedDict
 
 from langchain_core.runnables import RunnableConfig
@@ -105,6 +107,9 @@ class RunState(TypedDict, total=False):
 
 
 Update = dict[str, Any]
+
+
+log = logging.getLogger(__name__)
 
 
 class RunNotFoundError(LookupError):
@@ -548,19 +553,41 @@ async def call_model[T: BaseModel](
 ) -> tuple[T | None, Failure | None, Usage]:
     """One model call under a deadline. Expected failures come back as data, not exceptions."""
     call = ModelCall(role=role, key=key, system=system, prompt=prompt, output=output, context=ctx)
-    failed = Usage(calls=1)
+    failure: Failure | None = None
+    started = time.perf_counter()
     try:
         async with asyncio.timeout(timeout_s):
             reply = await model.complete(call)
     except TimeoutError:
-        return None, Failure(kind=FailureKind.TIMEOUT, detail=f"no reply in {timeout_s}s"), failed
+        failure = Failure(kind=FailureKind.TIMEOUT, detail=f"no reply in {timeout_s}s")
     except ProviderError as exc:
-        return None, Failure(kind=FailureKind.PROVIDER_ERROR, detail=str(exc)), failed
+        failure = Failure(kind=FailureKind.PROVIDER_ERROR, detail=str(exc))
     except RefusedError as exc:
-        return None, Failure(kind=FailureKind.REFUSED, detail=str(exc)), failed
+        failure = Failure(kind=FailureKind.REFUSED, detail=str(exc))
     except MalformedOutputError as exc:
-        return None, Failure(kind=FailureKind.MALFORMED_OUTPUT, detail=str(exc)), failed
+        failure = Failure(kind=FailureKind.MALFORMED_OUTPUT, detail=str(exc))
+    seconds = time.perf_counter() - started
+    # One key=value line per call, on stderr when PANEL_LOG_LEVEL=INFO, so a long run shows
+    # each retry as it happens instead of only in the final report.
+    if failure is not None:
+        log.info(
+            "model_call role=%s key=%s outcome=%s seconds=%.2f detail=%r",
+            role,
+            key,
+            failure.kind.value,
+            seconds,
+            failure.detail,
+        )
+        return None, failure, Usage(calls=1)
     usage = Usage(calls=1, input_tokens=reply.input_tokens, output_tokens=reply.output_tokens)
+    log.info(
+        "model_call role=%s key=%s outcome=ok seconds=%.2f input_tokens=%d output_tokens=%d",
+        role,
+        key,
+        seconds,
+        usage.input_tokens,
+        usage.output_tokens,
+    )
     return reply.value, None, usage
 
 

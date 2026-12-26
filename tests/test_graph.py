@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 
 import pytest
 
@@ -136,3 +137,19 @@ async def test_retry_feedback_reaches_the_writer(index: EvidenceIndex, settings:
     assert first.failure.kind is FailureKind.MALFORMED_OUTPUT
     assert second.feedback is not None
     assert "invalid" in second.feedback
+
+
+async def test_each_model_call_is_logged_with_its_outcome(
+    index: EvidenceIndex, settings: Settings, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="panel")
+    model = FaultInjector(
+        FakeModel(),
+        [Fault(role="writer", key="function-annotations", calls=[1], kind=FaultKind.TIMEOUT)],
+    )
+    report = await Pipeline(model, index, settings).run(DEMO_TASK)
+    lines = [r.getMessage() for r in caplog.records if r.name == "panel.graph"]
+    assert len(lines) == report.usage.calls
+    assert sum("outcome=timeout" in line for line in lines) == 1
+    assert any("role=writer key=function-annotations outcome=timeout" in line for line in lines)
+    assert any(line.startswith("model_call role=planner key=plan outcome=ok") for line in lines)
